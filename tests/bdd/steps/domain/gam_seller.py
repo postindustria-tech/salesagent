@@ -52,6 +52,7 @@ from tests.bdd.steps.generic._table import comma_list
 from tests.bdd.steps.generic._table import rows as table_rows
 from tests.factories.creative_asset import (
     LIBRARY_IMAGE_FORMAT,
+    asset_spec,
     build_assets,
     html_spec,
     image_spec,
@@ -479,6 +480,21 @@ def given_package_references_html_creative(ctx: dict, creative_id: str, markup: 
     """A library creative in the reference HTML format whose one asset is its markup, and no root URL or size."""
     assets = build_assets(html_spec("html_creative", content=markup))
     store_package_creative(ctx, creative_id, assets, fmt="display_300x250_html")
+
+
+@given(
+    parsers.parse(
+        'the package references the buyer\'s approved display_js creative "{creative_id}" whose script is "{script}"'
+    )
+)
+def given_package_references_javascript_creative(ctx: dict, creative_id: str, script: str) -> None:
+    """A library creative in the reference catalog's legacy ``display_js`` format: its one ``javascript`` asset.
+
+    AdCP 3.2.7 core/assets/javascript-asset.json: "Inline JavaScript content asset", the script
+    in ``content``, under the format's required ``js_creative`` slot. The row has no root URL or size; the product's option states the size.
+    """
+    assets = build_assets(asset_spec("js_creative", "javascript", content=script))
+    store_package_creative(ctx, creative_id, assets, fmt="display_js")
 
 
 @given(

@@ -19,6 +19,7 @@ exactly one size mode: "Exactly one of ``(width, height)``, ``sizes[]``, or ``mi
 any size its inventory takes.
 """
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -27,6 +28,9 @@ from typing import Any
 from adcp.types import AssetVariant as LibraryAssetVariant
 from adcp.types.domains.core.assets.asset_union import DisplayTagAsset as LibraryDisplayTagAsset
 from adcp.types.domains.core.assets.asset_union import HtmlAsset as LibraryHtmlAsset
+from adcp.types.domains.core.assets.asset_union import JavascriptAsset as LibraryJavascriptAsset
+from adcp.types.domains.core.assets.asset_union import JavascriptModuleType as LibraryJavascriptModuleType
+from adcp.types.domains.core.assets.asset_union import MarkupType as LibraryMarkupType
 from adcp.types.domains.core.assets.asset_union import UrlAsset as LibraryUrlAsset
 from adcp.types.domains.core.assets.asset_union import ZipAsset as LibraryZipAsset
 from pydantic import TypeAdapter, ValidationError
@@ -160,6 +164,8 @@ def _representation(
         return Html5BundleRepresentation(url=str(bundle.url), backup_image_url=_backup_image_url(assets, bundle))
     if isinstance(html := _parsed_first(assets, "html"), LibraryHtmlAsset):
         return HtmlRepresentation(content=html.content) if html.content else None
+    if kind == "display_tag" and isinstance(script := _parsed_first(assets, "javascript"), LibraryJavascriptAsset):
+        return _inline_script(script)
     if ad_request_url := _ad_request_url(data, assets, format_spec):
         return TagUrlRepresentation(url=ad_request_url)
     if kind in _NON_MEDIA_KINDS:
@@ -187,6 +193,41 @@ def _display_tag(tag: LibraryDisplayTagAsset) -> Representation:
         return InlineMarkupRepresentation(markup=asset.markup, markup_type=asset.markup_type)
     return PairedRedirectRepresentation(
         ad_request_url=str(asset.ad_request_url), clickthrough_url=str(asset.clickthrough_url)
+    )
+
+
+#: Text that ends a ``script`` element, or opens the comment state in which the element's own end
+#: tag is not seen (HTML Standard, "script data" tokenizer states). A script carrying either
+#: cannot be served from inside a ``script`` element.
+_BREAKS_OUT_OF_SCRIPT_ELEMENT = re.compile(r"</script|<!--", re.IGNORECASE)
+
+
+def _inline_script(script: LibraryJavascriptAsset) -> InlineMarkupRepresentation | None:
+    """An inline ``javascript`` asset as markup: a ``script`` element around its ``content``; ``None`` when that cannot run.
+
+    AdCP 3.2.7 ``core/assets/javascript-asset.json``: "Inline JavaScript content asset. For
+    third-party display ad markup, use the display_tag asset with delivery_type
+    ``inline_markup``". New senders are pointed to ``display_tag``; the reference catalog's legacy
+    ``display_js`` format still requires one ``javascript`` slot and declares
+    ``canonical: {"kind": "display_tag"}``, whose representations include "byte-preserved inline
+    markup" (``formats/canonical/display_tag.json``).
+
+    The ``script`` element is this seller's choice, not the spec's: the Google Ad Manager plan
+    serves an inline-markup carrier's ``markup`` as it stands, so the element is written here,
+    once, around unchanged content. Three contents are refused because the element would not run
+    them: blank content; content that would end the element early
+    (:data:`_BREAKS_OUT_OF_SCRIPT_ELEMENT`), which a browser would cut mid-script and show the
+    rest as text; and ``module_type: "commonjs"`` (``enums/javascript-module-type.json``), which
+    needs a ``require`` and a ``module`` no browser provides. ``esm`` is an ES module, which a
+    browser runs only from a module script.
+    """
+    if not script.content.strip() or _BREAKS_OUT_OF_SCRIPT_ELEMENT.search(script.content):
+        return None
+    if script.module_type == LibraryJavascriptModuleType.commonjs:
+        return None
+    opening = '<script type="module">' if script.module_type == LibraryJavascriptModuleType.esm else "<script>"
+    return InlineMarkupRepresentation(
+        markup=f"{opening}{script.content}</script>", markup_type=LibraryMarkupType.javascript
     )
 
 

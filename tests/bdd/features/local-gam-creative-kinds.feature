@@ -120,6 +120,21 @@ Feature: A Google Ad Manager seller creates each creative as the GAM creative it
 
   # GAM receives the bundle itself, fetched from the buyer's host; the backup image is not the
   # creative.
+  # core/assets/javascript-asset.json: "Inline JavaScript content asset. For third-party display
+  # ad markup, use the display_tag asset with delivery_type `inline_markup`". The reference
+  # catalog's legacy `display_js` format still declares one `javascript` slot. A GAM third-party
+  # creative takes markup, so this seller carries the script inside a `script` element (the
+  # element is this seller's choice), with the script's bytes unchanged.
+  @T-UC-002-local-gam-creative-javascript @extension
+  Scenario: A display_js creative's script becomes one third-party creative whose snippet runs it in a script element
+    Given the seller sells through Google Ad Manager as trafficker "2000001" on ad unit "4000001", and the buyer is its advertiser "3000001", with product formats '{"format_options": [{"format_kind": "display_tag", "format_option_id": "tag_728x90", "params": {"width": 728, "height": 90}}]}'
+    And the package references the buyer's approved display_js creative "cr-js" whose script is "document.write('<a href=https://prebid.org/landing?a=1&b=2>Example ad</a>');"
+    When the Buyer Agent sends the create_media_buy request
+    Then the response should succeed
+    And Google Ad Manager created one third-party creative for advertiser "3000001" whose snippet is "<script>document.write('<a href=https://prebid.org/landing?a=1&b=2>Example ad</a>');</script>" and which names no image URL
+    And Google Ad Manager created that creative at size 728x90
+    And Google Ad Manager associated that creative with the line item it created, at its own size
+
   @T-UC-002-local-gam-creative-html5-bundle @extension
   Scenario: An html5 creative's zip bundle becomes one HTML5 creative carrying the bundle, not an image of its backup
     Given the seller sells through Google Ad Manager as trafficker "2000001" on ad unit "4000001", and the buyer is its advertiser "3000001", with product formats '{"format_options": [{"format_kind": "html5", "format_option_id": "html5_300x250", "params": {"width": 300, "height": 250}}]}'

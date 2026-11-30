@@ -94,7 +94,11 @@ class TagUrlRepresentation(BaseModel):
 
 
 class InlineMarkupRepresentation(BaseModel):
-    """Third-party tag markup, preserved byte for byte, with its markup type."""
+    """Third-party tag markup with its markup type.
+
+    A buyer's ``display_tag`` markup is preserved byte for byte. An inline ``javascript`` asset
+    is carried as a ``script`` element the seller writes around its unchanged content.
+    """
 
     model_config = _FROZEN
 
