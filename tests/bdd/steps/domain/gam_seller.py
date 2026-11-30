@@ -470,6 +470,28 @@ def given_buyer_holds_creative_recorded_with_own_id(ctx: dict, creative_id: str,
     ctx["env"]._commit_factory_data()
 
 
+def _hold_previewed_inline_creative(
+    ctx: dict, creative_id: str, format_id: str, slot: str, asset_type: str, content: str, preview_url: str
+) -> None:
+    """A library creative whose one asset is inline *content*, recorded as sync_creatives records one.
+
+    The sync records the first render of the creative agent's preview as the creative's root
+    ``url``, ``width`` and ``height`` (src/core/tools/creatives/_processing.py).
+    """
+    from tests.factories.creative_asset import asset_spec
+
+    _library_creative(
+        ctx,
+        creative_id,
+        format_id,
+        asset_spec(slot, asset_type, content=content),
+        url=preview_url,
+        width=300,
+        height=250,
+    )
+    ctx["env"]._commit_factory_data()
+
+
 @given(
     parsers.parse(
         'the buyer holds an approved 300x250 HTML creative "{creative_id}" with markup "{markup}", '
@@ -477,25 +499,27 @@ def given_buyer_holds_creative_recorded_with_own_id(ctx: dict, creative_id: str,
     )
 )
 def given_buyer_holds_html_creative(ctx: dict, creative_id: str, markup: str, preview_url: str) -> None:
-    """A library creative in the reference HTML format, recorded as sync_creatives records one.
+    """A library creative in the reference HTML format: its one asset is HTML markup.
 
-    Its one asset is HTML markup (core/assets/html-asset.json: ``asset_type: "html"``, the
-    markup in ``content``). The sync records the first render of the creative agent's preview
-    as the creative's root ``url``, ``width`` and ``height``
-    (src/core/tools/creatives/_processing.py).
+    core/assets/html-asset.json: ``asset_type: "html"``, the markup in ``content``.
     """
-    from tests.factories.creative_asset import asset_spec
-
-    _library_creative(
-        ctx,
-        creative_id,
-        "display_300x250_html",
-        asset_spec("html_creative", "html", content=markup),
-        url=preview_url,
-        width=300,
-        height=250,
+    _hold_previewed_inline_creative(
+        ctx, creative_id, "display_300x250_html", "html_creative", "html", markup, preview_url
     )
-    ctx["env"]._commit_factory_data()
+
+
+@given(
+    parsers.parse(
+        'the buyer holds an approved 300x250 JavaScript creative "{creative_id}" with script "{script}", '
+        'recorded with the creative agent\'s preview link "{preview_url}" as its URL'
+    )
+)
+def given_buyer_holds_javascript_creative(ctx: dict, creative_id: str, script: str, preview_url: str) -> None:
+    """A library creative in the reference catalog's legacy ``display_js`` format: its one asset is inline JavaScript.
+
+    core/assets/javascript-asset.json: ``asset_type: "javascript"``, the script in ``content``.
+    """
+    _hold_previewed_inline_creative(ctx, creative_id, "display_js", "js_creative", "javascript", script, preview_url)
 
 
 @given(parsers.parse('the seller\'s ad server is now "{adapter_type}", which takes no creatives from the seller'))
