@@ -15,6 +15,8 @@ from __future__ import annotations
 from datetime import date
 from types import SimpleNamespace
 
+import pytest
+from adcp.server.helpers import MEDIA_BUY_STATE_MACHINE
 from adcp.types import MediaBuyStatus
 
 from src.core.tools._media_buy_status import (
@@ -23,6 +25,7 @@ from src.core.tools._media_buy_status import (
     PERSISTED_STATUS_TO_CANONICAL,
     TERMINAL_STATUSES,
     resolve_canonical_status,
+    seller_valid_actions,
 )
 from src.core.tools.media_buy_list import _compute_status
 
@@ -284,3 +287,24 @@ class TestTheFlightWindowNeverOverridesAnExplicitDecision:
             # Both inside the window and long past it: neither edge re-derives it.
             assert resolve_canonical_status(buy, date(2025, 2, 1)) == terminal, terminal
             assert resolve_canonical_status(buy, date(2025, 6, 1)) == terminal, terminal
+
+
+class TestCancelIsNotAdvertisedWhileEveryCancelIsRefused:
+    """``update_media_buy`` refuses every cancel with NOT_CANCELLABLE (prebid/salesagent#1261).
+
+    update_media_buy.mdx: "When a specific action is unsupported for a given buy for business
+    reasons (contractual obligations, platform constraints, policy), the seller MUST omit only
+    that action from ``valid_actions``". get_media_buys.mdx: "Any media buy returned by
+    ``get_media_buys`` MUST be reachable by every task in its ``valid_actions``."
+    """
+
+    @pytest.mark.parametrize("status", sorted(MEDIA_BUY_STATE_MACHINE))
+    def test_no_status_advertises_cancel(self, status: str) -> None:
+        assert "cancel" not in seller_valid_actions(status)
+
+    @pytest.mark.parametrize("status", sorted(status for status, actions in MEDIA_BUY_STATE_MACHINE.items() if actions))
+    def test_only_cancel_and_add_packages_are_left_out(self, status: str) -> None:
+        """ "omit only that action ... never the whole set": every other action stays, in order."""
+        expected = [action for action in MEDIA_BUY_STATE_MACHINE[status] if action not in {"cancel", "add_packages"}]
+        assert expected
+        assert seller_valid_actions(status) == expected

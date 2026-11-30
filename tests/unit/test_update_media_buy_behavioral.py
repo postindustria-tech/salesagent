@@ -2666,7 +2666,7 @@ class TestUC003StateMachine:
     # BR-UC-002-media-buy-status-dual-emit.feature ("update_media_buy on a scheduled buy
     # normalizes status and reports valid_actions"), whose Thens assert
     # ``the wire media_buy_status should be "pending_start"`` and
-    # ``the wire valid_actions should include "update_budget"/"cancel"``. Measured in run
+    # ``the wire valid_actions should include "update_budget"``. Measured in run
     # innet_150926_1232: PASSED on a2a, mcp and rest (bdd_inprocess) and on e2e_rest
-    # (bdd_e2e). The scenario drives a status the old hardcode could never produce, so it
+    # (bdd_e2e). That run predates the scenario's ``should not include "cancel"`` line. The scenario drives a status the old hardcode could never produce, so it
     # grades the same fix strictly better than a mocked DB read could.

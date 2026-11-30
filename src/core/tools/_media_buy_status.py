@@ -60,15 +60,40 @@ from src.core.database.models import PersistedMediaBuyStatus
 #: to.
 UNSUPPORTED_ACTIONS: Mapping[str, str] = {"add_packages": "new_packages"}
 
+#: The actions ``update_media_buy`` refuses with NOT_CANCELLABLE in every status, so no buy
+#: advertises them. Each maps to the request field that asks for it, and
+#: ``media_buy_update`` derives its refused fields from the values, so the action that is
+#: not advertised and the field that is refused cannot drift apart.
+#:
+#: This seller does not implement cancellation (prebid/salesagent#1261):
+#: ``media_buy_update._refuse_cancellation`` answers every ``canceled: true`` with
+#: NOT_CANCELLABLE, the code both pinned ``canceled`` fields name. update_media_buy.mdx:
+#: "When a specific action is unsupported for a given buy for business reasons (contractual
+#: obligations, platform constraints, policy), the seller MUST omit only that action from
+#: ``valid_actions`` (and the corresponding entry from ``available_actions[]``) on the buy
+#: rather than silently rejecting the corresponding update." get_media_buys.mdx: "Any media
+#: buy returned by ``get_media_buys`` MUST be reachable by every task in its
+#: ``valid_actions``", and "Sellers MAY omit actions based on business rules (e.g., omit
+#: ``cancel`` ...)". Kept apart from
+#: :data:`UNSUPPORTED_ACTIONS` because that mapping also selects the UNSUPPORTED_FEATURE
+#: refusal, and a cancel keeps its own code. Remove ``cancel`` here in the change that
+#: implements cancellation.
+NOT_CANCELLABLE_ACTIONS: Mapping[str, str] = {"cancel": "canceled"}
+
 
 def seller_valid_actions(status: str) -> list[str]:
     """The ``valid_actions[]`` this seller advertises for a media buy in *status*.
 
-    The SDK's state machine for the status, less :data:`UNSUPPORTED_ACTIONS`. Every surface
-    that emits ``valid_actions`` (create, update and get_media_buys) reads it here, so the
-    three cannot advertise different sets for one buy.
+    The SDK's state machine for the status, less :data:`UNSUPPORTED_ACTIONS` and
+    :data:`NOT_CANCELLABLE_ACTIONS`. Every surface that emits ``valid_actions`` (create,
+    update and get_media_buys) reads it here, so the three cannot advertise different sets
+    for one buy.
     """
-    return [action for action in valid_actions_for_status(status) if action not in UNSUPPORTED_ACTIONS]
+    return [
+        action
+        for action in valid_actions_for_status(status)
+        if action not in UNSUPPORTED_ACTIONS and action not in NOT_CANCELLABLE_ACTIONS
+    ]
 
 
 # Keyed by the vocabulary TYPE rather than by bare strings, so a member with no

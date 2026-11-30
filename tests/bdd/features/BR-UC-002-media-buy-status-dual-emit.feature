@@ -110,7 +110,10 @@ Feature: AdCP 3.1 media_buy_status on create/update responses
     And the response should succeed
     And the wire media_buy_status should be "pending_start"
     And the wire valid_actions should include "update_budget"
-    And the wire valid_actions should include "cancel"
+    And the wire valid_actions should not include "cancel"
+    # This seller refuses every cancel with NOT_CANCELLABLE (prebid/salesagent#1261), so it
+    # does not advertise the action. update_media_buy.mdx: "the seller MUST omit only that
+    # action from `valid_actions` ... rather than silently rejecting the corresponding update".
 
   # salesagent-109m: update_media_buy must date-refine media_buy_status through the SAME
   # resolver get_media_buys uses (_compute_status / resolve_canonical_status), so the two

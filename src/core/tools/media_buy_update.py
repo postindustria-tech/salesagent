@@ -19,7 +19,7 @@ from adcp.server.helpers import MEDIA_BUY_STATE_MACHINE, is_terminal_status
 from adcp.types import GeneratedTaskStatus as AdcpTaskStatus
 from adcp.types import MediaBuyStatus
 
-from src.core.tools._media_buy_status import UNSUPPORTED_ACTIONS, seller_valid_actions
+from src.core.tools._media_buy_status import NOT_CANCELLABLE_ACTIONS, UNSUPPORTED_ACTIONS, seller_valid_actions
 from src.core.tools._media_buy_transitions import advance_past_pending_creatives
 from src.core.tools.media_buy_list import _compute_status
 
@@ -332,7 +332,9 @@ _NON_INSTRUCTION_PACKAGE_FIELDS: frozenset[str] = frozenset({"package_id", "cont
 #: (prebid/salesagent#1261), and both pinned fields name the refusal: "Sellers MAY reject with
 #: NOT_CANCELLABLE" (update-media-buy-request.json and package-update.json). So it is answered by
 #: :func:`_refuse_cancellation`, not by the UNSUPPORTED_FEATURE refusal of the derived sets.
-_REFUSED_AS_NOT_CANCELLABLE: frozenset[str] = frozenset({"canceled"})
+#: The fields are the values of :data:`~src.core.tools._media_buy_status.NOT_CANCELLABLE_ACTIONS`,
+#: which also keeps the matching ``cancel`` action out of ``valid_actions[]``.
+_REFUSED_AS_NOT_CANCELLABLE: frozenset[str] = frozenset(NOT_CANCELLABLE_ACTIONS.values())
 
 #: The package-update fields this seller accepts in its DTO — because the pinned schema
 #: declares them — and cannot execute. DERIVED by SUBTRACTION from the DTO's own field set,
