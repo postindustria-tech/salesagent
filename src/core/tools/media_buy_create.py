@@ -1211,7 +1211,7 @@ def _build_adapter_asset_from_creative(
             logger.warning(log_safe(f"[ASSET] Could not load format spec for {creative.creative_id}: {e}"))
 
     url, width, height = extract_media_url_and_dimensions(creative_data, format_spec, identity.kind, declarations)
-    markup = extract_html_markup(creative_data)
+    markup = extract_html_markup(creative_data, identity.kind)
     click_url = extract_click_url(creative_data, format_spec)
     impression_tracker_url = extract_impression_tracker_url(creative_data, format_spec)
 
@@ -1249,8 +1249,9 @@ def _build_adapter_asset_from_creative(
         "name": creative.name or f"Creative {creative.creative_id}",
     }
     if markup:
-        # An html asset is delivered as its markup (AdCP 3.2.7 core/assets/html-asset.json,
-        # ``content``), never as the URL of a page that renders it.
+        # An html or javascript asset is delivered as markup built from its ``content``
+        # (AdCP 3.2.7 core/assets/html-asset.json, core/assets/javascript-asset.json), never
+        # as the URL of a page that renders it.
         asset.update(snippet=markup, snippet_type="html")
     else:
         asset["url"] = url

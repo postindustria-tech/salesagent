@@ -16,6 +16,11 @@
 #   operation without applying it".
 # - core/assets/html-asset.json: "Inline HTML content asset", the markup in `content`. GAM
 #   serves markup as a ThirdPartyCreative's `snippet`.
+# - core/assets/javascript-asset.json: "Inline JavaScript content asset", the script in
+#   `content`. The reference catalog's `display_js` format requires one such slot and declares
+#   `canonical: {"kind": "display_tag"}`; formats/canonical/display_tag.json: "Third-party-served
+#   display creative". GAM serves it as a ThirdPartyCreative whose `snippet` is a script element
+#   around the content.
 # Ungraded by the storyboard runner.
 #
 # Transports: a2a, mcp and rest with the real GoogleAdManager adapter over a stand-in SOAP
@@ -50,6 +55,17 @@ Feature: UC-006 a Google Ad Manager seller traffics assigned creatives onto its 
     When the Buyer Agent references library creative "cr-html", without resending it, assigned to package "pkg-banner-a"
     Then creative "cr-html" is assigned to package "pkg-banner-a"
     And Google Ad Manager created one third-party creative for advertiser "3000001" whose snippet is "<div>Example ad</div>" and which names no image URL
+    And Google Ad Manager associated that creative with line items "5000001"
+
+  # The same for a creative whose one asset is inline JavaScript: the script is what GAM
+  # serves, inside a script element, and the preview page is not sent to GAM as an image.
+  @T-UC-006-local-gam-javascript-creative
+  Scenario: A JavaScript creative is created in GAM as a third-party creative whose snippet runs its script
+    Given the product "prod-banner" supports format_ids ["display_300x250_image", "display_js"]
+    And the buyer holds an approved 300x250 JavaScript creative "cr-js" with script "window.exampleAd = true;", recorded with the creative agent's preview link "https://preview.example.com/cr-js" as its URL
+    When the Buyer Agent references library creative "cr-js", without resending it, assigned to package "pkg-banner-a"
+    Then creative "cr-js" is assigned to package "pkg-banner-a"
+    And Google Ad Manager created one third-party creative for advertiser "3000001" whose snippet is "<script>window.exampleAd = true;</script>" and which names no image URL
     And Google Ad Manager associated that creative with line items "5000001"
 
   @T-UC-006-local-gam-weighted-assignment

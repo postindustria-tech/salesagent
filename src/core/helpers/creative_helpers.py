@@ -15,8 +15,9 @@ count as one -- a comment that invalidates the number it describes.
 
 import json
 import logging
+import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from functools import lru_cache
 from importlib.resources import files
 from typing import TYPE_CHECKING, Any
@@ -863,16 +864,56 @@ def _media_asset_candidates(
     return candidates
 
 
-def extract_html_markup(creative_data: dict[str, Any]) -> str | None:
-    """The ``content`` of the creative's ``html`` asset, or ``None`` when it has none.
+#: Text that ends a ``script`` element, or opens a comment inside one, when an HTML parser
+#: reads it: a script carrying either cannot be served inside the element unchanged.
+_BREAKS_OUT_OF_SCRIPT_ELEMENT = re.compile(r"</script|<!--", re.IGNORECASE)
+
+
+def _inline_assets(creative_data: dict[str, Any], asset_type: str) -> Iterator[dict[str, Any]]:
+    """The creative's assets of *asset_type* that carry non-blank ``content``, in manifest order."""
+    for asset in (creative_data.get("assets") or {}).values():
+        if (
+            isinstance(asset, dict)
+            and asset.get("asset_type") == asset_type
+            and str(asset.get("content") or "").strip()
+        ):
+            yield asset
+
+
+def extract_html_markup(creative_data: dict[str, Any], kind: str | None = None) -> str | None:
+    """The markup an ad server serves for the creative's inline asset, or ``None`` when it has none.
 
     AdCP 3.2.7 core/assets/html-asset.json: an html asset is discriminated by
     ``asset_type: "html"`` and carries its markup in ``content``.
+
+    core/assets/javascript-asset.json: "Inline JavaScript content asset. For third-party
+    display ad markup, use the display_tag asset with delivery_type ``inline_markup``". The
+    reference catalog's legacy ``display_js`` format still requires one such slot and declares
+    ``canonical: {"kind": "display_tag"}``, a "Third-party-served display creative"
+    (formats/canonical/display_tag.json). The spec does not say how a seller serves the
+    script. Google Ad Manager's third-party creative takes markup, so this seller's choice is
+    a ``script`` element around the content, its bytes unchanged. ``module_type: "esm"``
+    (enums/javascript-module-type.json) is an ES module, which a browser runs only from a
+    module script.
+
+    A javascript asset gives no markup when a ``script`` element cannot run it unchanged: its
+    content is blank, it contains ``</script`` or ``<!--`` (either changes how the parser
+    reads the element), or it is a ``commonjs`` module, which no browser runs. It also gives
+    none when the creative's canonical *kind* is known and is not ``display_tag``: the
+    script is then not what the format serves.
+
+    An html asset is the creative's own document and is served ahead of a javascript asset.
     """
-    for asset in (creative_data.get("assets") or {}).values():
-        if isinstance(asset, dict) and asset.get("asset_type") == "html" and asset.get("content"):
-            return str(asset["content"])
-    return None
+    if html := next(_inline_assets(creative_data, "html"), None):
+        return str(html["content"])
+    script = next(_inline_assets(creative_data, "javascript"), None)
+    if script is None or kind not in (None, "display_tag"):
+        return None
+    content = str(script["content"])
+    if script.get("module_type") == "commonjs" or _BREAKS_OUT_OF_SCRIPT_ELEMENT.search(content):
+        return None
+    opening = '<script type="module">' if script.get("module_type") == "esm" else "<script>"
+    return f"{opening}{content}</script>"
 
 
 def extract_media_url_and_dimensions(
