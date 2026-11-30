@@ -863,13 +863,16 @@ Feature: BR-UC-019 Query Media Buys
     And the media buy "mb-001" valid_actions set should equal <expected_actions>
     # @source repo=adcp ref=v3.2.7 path=static/schemas/source/media-buy/update-media-buy-request.json pointer=/properties/new_packages
     # @source repo=adcp ref=v3.2.7 path=static/schemas/source/media-buy/get-media-buys-response.json
+    # No row lists `cancel`: this seller refuses every cancel with NOT_CANCELLABLE
+    # (prebid/salesagent#1261). update_media_buy.mdx (v3.2.7): "the seller MUST omit only that
+    # action from `valid_actions` ... rather than silently rejecting the corresponding update".
 
     Examples: Valid partitions
       | partition                  | status            | expected_actions                                                                          |
-      | pending_creatives_actions  | pending_creatives | [cancel, update_budget, update_dates, update_packages, sync_creatives]                    |
-      | pending_start_actions      | pending_start     | [cancel, update_budget, update_dates, update_packages]                                    |
-      | active_actions             | active            | [pause, cancel, update_budget, update_dates, update_packages]                             |
-      | paused_actions             | paused            | [resume, cancel, update_budget, update_dates]                                             |
+      | pending_creatives_actions  | pending_creatives | [update_budget, update_dates, update_packages, sync_creatives]                            |
+      | pending_start_actions      | pending_start     | [update_budget, update_dates, update_packages]                                            |
+      | active_actions             | active            | [pause, update_budget, update_dates, update_packages]                                     |
+      | paused_actions             | paused            | [resume, update_budget, update_dates]                                                     |
       | terminal_empty             | completed         | []                                                                                        |
 
   @T-UC-019-boundary-valid-actions @boundary @valid_actions @schema-v3.1
