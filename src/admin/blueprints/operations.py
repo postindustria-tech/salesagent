@@ -13,9 +13,10 @@ from src.core.database.models import PersistedMediaBuyStatus, PushNotificationCo
 from src.core.database.repositories.media_buy import MediaBuyRepository
 from src.core.database.repositories.principal import PrincipalRepository
 from src.core.errors.details import RejectionReasonDetails
-from src.core.exceptions import AdCPMediaBuyRejectedError
+from src.core.exceptions import AdCPMediaBuyRejectedError, AdCPSalesAgentError
 from src.core.schemas import CreateMediaBuyError, CreateMediaBuySuccess, Error, Package
 from src.core.tools.media_buy_create import ApprovalOutcome
+from src.core.tools.media_buy_update import execute_approved_media_buy_update
 from src.core.webhooks.delivery import WebhookTaskContext
 from src.services.protocol_webhook_service import get_protocol_webhook_service
 
@@ -449,6 +450,15 @@ def approve_media_buy(tenant_id, media_buy_id, **kwargs):
                             logger.warning(f"Failed to send webhook notification: {webhook_err}")
 
                     flash("Media buy approved and order created successfully", "success")
+                elif step_data["tool_name"] == "update_media_buy":
+                    # The buyer's update_media_buy waited for this approval: apply it now.
+                    try:
+                        execute_approved_media_buy_update(step_data["step_id"], tenant_id)
+                    except AdCPSalesAgentError as update_error:
+                        logger.error(f"[APPROVAL] Approved update of {media_buy_id} failed: {update_error}")
+                        flash(f"Media buy update approved but not applied: {update_error.message}", "error")
+                    else:
+                        flash("Media buy update approved and applied successfully", "success")
                 else:
                     db_session.commit()
                     flash("Media buy approved successfully", "success")

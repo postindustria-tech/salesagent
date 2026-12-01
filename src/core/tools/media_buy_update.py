@@ -39,6 +39,7 @@ from src.core.exceptions import (
     AdCPGoneError,
     AdCPMediaBuyNotFoundError,
     AdCPNotCancellableError,
+    AdCPPersistedStateError,
     AdCPValidationError,
 )
 from src.core.format_satisfaction import FormatSatisfaction, creative_refusal, creative_satisfies
@@ -65,6 +66,7 @@ from src.core.database.repositories.uow import CreativeUoW
 from src.core.errors.details import (
     AdapterFailureDetails,
     CapabilityRefusalDetails,
+    ConfigurationDetails,
     ConflictDetails,
     CreativeRefDetails,
     EntityRefDetails,
@@ -73,7 +75,7 @@ from src.core.errors.details import (
     ValidationDetails,
 )
 from src.core.helpers.adapter_helpers import get_adapter
-from src.core.resolved_identity import AccountIdentity, ResolvedIdentity
+from src.core.resolved_identity import AccountIdentity, ResolvedIdentity, identity_of
 from src.core.schemas import (
     AdCPPackageUpdate,
     AffectedPackage,
@@ -854,7 +856,53 @@ def _update_media_buy_impl(
     req: UpdateMediaBuyRequest,
     identity: AccountIdentity,
 ) -> UpdateMediaBuyResult:
+    """The transport-agnostic implementation of ``update_media_buy``."""
+    return _update_media_buy(req, identity)
+
+
+def execute_approved_media_buy_update(step_id: str, tenant_id: str) -> UpdateMediaBuyResult:
+    """Apply the ``update_media_buy`` request a seller approved, and end the buyer's task.
+
+    A seller that approves updates by hand answers the buyer with a submitted task and
+    applies nothing; the task's workflow step keeps the request (``request_data``). Every
+    admin approval route calls this once the seller approves that step. The stored request
+    runs through the same update the tool runs, as the buy's owner on the buy's account,
+    without asking for the approval a second time. The step ends ``completed`` with the
+    update's result, which is the task's terminal result (update-media-buy-response.json,
+    UpdateMediaBuySubmitted: "the updated media buy state lands in the terminal result,
+    not this envelope"). An update that is refused now, for example because the buy was
+    canceled while the request waited, ends the step ``failed`` and raises.
+    """
+    try:
+        with MediaBuyUoW(tenant_id) as uow:
+            assert uow.workflows is not None
+            assert uow.media_buys is not None
+            req = UpdateMediaBuyRequest.model_validate(uow.workflows.get_by_step_id_or_raise(step_id).request_data)
+            media_buy = uow.media_buys.get_by_id_or_raise(req.media_buy_id)
+            principal_id, account_id = media_buy.principal_id, media_buy.account_id
+        if account_id is None:
+            # The same refusal execute_approved_media_buy makes: the account is read off
+            # the row, never synthesised.
+            raise AdCPPersistedStateError(details=ConfigurationDetails(media_buy_id=req.media_buy_id))
+        # After the unit above has closed: identity_of opens its own sessions (GH #1644).
+        identity = identity_of(tenant_id, principal_id, account_id)
+        return _update_media_buy(req, identity, approved_step_id=step_id)
+    except Exception as exc:
+        get_context_manager().audit_workflow_step_failure(step_id, exc)
+        raise
+
+
+def _update_media_buy(
+    req: UpdateMediaBuyRequest,
+    identity: AccountIdentity,
+    *,
+    approved_step_id: str | None = None,
+) -> UpdateMediaBuyResult:
     """Shared implementation for update_media_buy (used by both MCP and A2A).
+
+    ``approved_step_id`` is the workflow step of a request the seller already approved
+    (``execute_approved_media_buy_update``): the update is applied under that step instead
+    of a new one, and no approval is asked for.
 
     Callers construct the validated UpdateMediaBuyRequest at their boundary
     (MCP wrapper from typed FastMCP params, A2A raw from dict params).
@@ -997,35 +1045,42 @@ def _update_media_buy_impl(
             # Create or get persistent context and workflow step
             # (ctx_manager + step were hoisted before the try block so the
             # AdCPSalesAgentError / Exception handlers can mark the step as failed)
-            ctx_id = None
-            persistent_ctx = None
+            step_id = approved_step_id
+            if step_id is None:
+                ctx_id = None
+                persistent_ctx = None
 
-            persistent_ctx = ctx_manager.get_or_create_context(
-                tenant_id=tenant.tenant_id,
-                principal_id=principal_id,  # Now guaranteed to be str
-                context_id=ctx_id,
-                is_async=True,
-            )
+                persistent_ctx = ctx_manager.get_or_create_context(
+                    tenant_id=tenant.tenant_id,
+                    principal_id=principal_id,  # Now guaranteed to be str
+                    context_id=ctx_id,
+                    is_async=True,
+                )
 
-            # Verify persistent_ctx is not None. In the async path this is
-            # only None when a buyer-supplied context_id does not resolve —
-            # a not-found condition, not a transient adapter outage.
-            if persistent_ctx is None:
-                raise AdCPContextNotFoundError(details=EntityRefDetails(context_id=ctx_id), field="context_id")
+                # Verify persistent_ctx is not None. In the async path this is
+                # only None when a buyer-supplied context_id does not resolve —
+                # a not-found condition, not a transient adapter outage.
+                if persistent_ctx is None:
+                    raise AdCPContextNotFoundError(details=EntityRefDetails(context_id=ctx_id), field="context_id")
 
-            # Create workflow step for this tool call
-            step = ctx_manager.create_workflow_step(
-                context_id=persistent_ctx.context_id,  # Now safe to access
-                step_type="tool_call",
-                owner="principal",
-                status="in_progress",
-                tool_name="update_media_buy",
-                request_data=req,
-            )
+                # Create workflow step for this tool call
+                step = ctx_manager.create_workflow_step(
+                    context_id=persistent_ctx.context_id,  # Now safe to access
+                    step_type="tool_call",
+                    owner="principal",
+                    status="in_progress",
+                    tool_name="update_media_buy",
+                    request_data=req,
+                )
+                step_id = step.step_id
 
             principal = identity.principal
 
             adapter = get_adapter(identity)
+            if approved_step_id is not None:
+                # The seller has given the approval this adapter is configured to ask for.
+                # Both gates read the set: the one below, and GoogleAdManager.update_media_buy's own.
+                adapter.manual_approval_operations.discard("update_media_buy")
             today = date.today()
 
             # spec (core/product.json `property_targeting_allowed`): reject property_list targeting
@@ -1082,9 +1137,6 @@ def _update_media_buy_impl(
                         property_targeting_violations.append(violation)
                 raise_if_property_targeting_violations(property_targeting_violations)
 
-            assert step is not None
-            assert persistent_ctx is not None
-
             # Check if manual approval is required
             manual_approval_required = adapter.manual_approval_required
             manual_approval_operations = adapter.manual_approval_operations
@@ -1099,12 +1151,12 @@ def _update_media_buy_impl(
                 # here would emit the adcp-6.6 default status="completed", falsely asserting the
                 # update was applied. task_id is the workflow step the admin approval flow acts on.
                 approval_response = UpdateMediaBuySubmitted(
-                    task_id=step.step_id,
-                    message=f"Media buy update submitted for approval (task {step.step_id}).",
+                    task_id=step_id,
+                    message=f"Media buy update submitted for approval (task {step_id}).",
                     errors=property_list_unsupported_advisories(req.packages, adapter),
                 )
                 ctx_manager.audit_workflow_step_result(
-                    step.step_id,
+                    step_id,
                     approval_response,
                     status="requires_approval",
                     request_obj=req,
@@ -1117,7 +1169,7 @@ def _update_media_buy_impl(
                 # Create ObjectWorkflowMapping so the admin approval flow can
                 # find this update and execute it after human approval.
                 mapping = ObjectWorkflowMapping(
-                    step_id=step.step_id,
+                    step_id=step_id,
                     object_type="media_buy",
                     object_id=req.media_buy_id,
                     action="update",
@@ -1794,14 +1846,16 @@ def _update_media_buy_impl(
             advance_past_pending_creatives(uow.media_buys, uow.assignments, req.media_buy_id or "")
 
             # Create ObjectWorkflowMapping to link media buy update to workflow step
-            # This enables webhook delivery when the update completes
-            mapping = ObjectWorkflowMapping(
-                step_id=step.step_id,
-                object_type="media_buy",
-                object_id=req.media_buy_id,
-                action="update",
-            )
-            session.add(mapping)
+            # This enables webhook delivery when the update completes. An approved step
+            # already has it, from the request that waited for the approval.
+            if approved_step_id is None:
+                mapping = ObjectWorkflowMapping(
+                    step_id=step_id,
+                    object_type="media_buy",
+                    object_id=req.media_buy_id,
+                    action="update",
+                )
+                session.add(mapping)
 
             # THE ONE ASSEMBLY POINT for affected_packages: one snapshot per package this
             # update modified, built after every branch has run, so a package touched on
@@ -1859,7 +1913,7 @@ def _update_media_buy_impl(
 
             # Persist success with response data, then return
             # Use mode="json" to ensure enums are serialized as strings for JSONB storage
-            ctx_manager.audit_workflow_step_result(step.step_id, final_response)
+            ctx_manager.audit_workflow_step_result(step_id, final_response)
 
         # No status assignment: UpdateMediaBuySuccess IS the completed branch of
         # update-media-buy-response.json's oneOf, so its ``status`` is the const

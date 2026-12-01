@@ -4,6 +4,7 @@ Tests workflow list, approval, and rejection via Flask test client.
 Requires PostgreSQL (integration_db fixture).
 """
 
+import asyncio
 import uuid
 from datetime import UTC, datetime
 from unittest.mock import patch
@@ -13,12 +14,21 @@ from sqlalchemy import delete, select
 
 from src.admin.app import create_app
 from src.core.database.database_session import get_db_session
-from src.core.database.models import Context, Principal, Tenant, WorkflowStep
+from src.core.database.models import Context, PersistedMediaBuyStatus, Principal, Tenant, WorkflowStep
+from src.core.database.repositories import MediaBuyRepository
+from src.core.database.repositories.workflow import WorkflowRepository
+from src.core.resolved_identity import AccountIdentity
+from src.core.schemas import GetTaskStatusRequest, GetTaskStatusResponse
+from src.core.tools.task_management import _get_task_status_impl
+from tests.factories import MediaBuyFactory
 from tests.factories.principal import plaintext_token_for
+from tests.helpers.gam_client import gam_line_item, stub_gam_client
 from tests.helpers.media_buy_approval import (
     ADAPTER_BOUNDARY,
+    SeededBuy,
     adapter_success,
     login_as,
+    pending_media_buy,
     seed_pending_buy,
 )
 from tests.helpers.media_buy_write_seam import (
@@ -27,12 +37,16 @@ from tests.helpers.media_buy_write_seam import (
     read_media_buy_state,
 )
 from tests.utils.database_helpers import create_tenant_with_timestamps
+from tests.utils.tenant_setup import onboard_gam
 
 app = create_app()
 
 pytestmark = [pytest.mark.admin, pytest.mark.requires_db]
 
 _TENANT_ID = "wf_test_tenant"
+
+# Google's SOAP client, where GAMClientManager constructs it (tests/harness/gam.py GAM_CLIENT_PATCH).
+_GAM_CLIENT = "src.adapters.gam.client.ad_manager.AdManagerClient"
 
 
 @pytest.fixture
@@ -389,3 +403,191 @@ class TestWorkflowApprovalMovesMediaBuy:
             f"{after.status!r}; require_tenant_access() is not holding"
         )
         assert after.confirmed_at is None, "an outsider's request stamped the seller-commitment instant"
+
+
+def _submit_pause_for_approval(*, gam_line_item_id: str | None = None) -> tuple[SeededBuy, AccountIdentity]:
+    """An active buy of a seller that approves updates by hand, with the buyer's pause submitted.
+
+    The pause goes through production's ``update_media_buy`` on the seller's real adapter, so
+    the step the returned ``SeededBuy`` names is the task the buyer was given, in the state
+    the tool leaves it. Returns the buyer's identity too, for reading the task back as the buyer.
+
+    The seller runs the Mock adapter, or, given ``gam_line_item_id``, Google Ad Manager with
+    the buy's one package booked as that line item; the caller then stands in Google's
+    client (``_GAM_CLIENT``).
+
+    Requires the factories to be bound to a session (the ``factory_session`` fixture).
+    """
+    from src.core.resolved_identity import identity_of
+    from src.core.tools.media_buy_update import _update_media_buy_impl
+    from tests.factories import (
+        AdapterConfigFactory,
+        MediaPackageFactory,
+        PricingOptionFactory,
+        PrincipalFactory,
+        ProductFactory,
+        TenantFactory,
+    )
+    from tests.factories.request import UpdateMediaBuyRequestFactory
+
+    suffix = uuid.uuid4().hex[:8]
+    tenant = TenantFactory(tenant_id=f"t_upd_{suffix}", ad_server="mock")
+    if gam_line_item_id is None:
+        AdapterConfigFactory(tenant=tenant, adapter_type="mock", mock_manual_approval_required=True)
+        principal = PrincipalFactory(tenant=tenant, principal_id=f"p_upd_{suffix}")
+    else:
+        onboard_gam(tenant, trafficker_id="2000001").gam_manual_approval_required = True
+        principal = PrincipalFactory(
+            tenant=tenant,
+            principal_id=f"p_upd_{suffix}",
+            platform_mappings={"google_ad_manager": {"advertiser_id": "3000001"}},
+        )
+    product = ProductFactory(tenant=tenant, product_id=f"prod_upd_{suffix}")
+    PricingOptionFactory(product=product)
+    media_buy = pending_media_buy(
+        tenant=tenant,
+        principal=principal,
+        package={"product_id": product.product_id, "budget": 5000.0, "pricing_option_id": "cpm_usd_fixed"},
+        starts_in_days=-1,
+        flight_days=30,
+        media_buy_id=f"mb_upd_{suffix}",
+        status="active",
+    )
+    package = MediaPackageFactory(media_buy=media_buy, package_id=f"pkg_upd_{suffix}")
+    if gam_line_item_id is not None:
+        package.package_config = {**package.package_config, "platform_line_item_id": gam_line_item_id}
+    MediaBuyFactory._meta.sqlalchemy_session.commit()
+
+    identity = identity_of(tenant.tenant_id, principal.principal_id, media_buy.account_id)
+    submitted = _update_media_buy_impl(
+        UpdateMediaBuyRequestFactory(
+            media_buy_id=media_buy.media_buy_id,
+            account={"account_id": media_buy.account_id},
+            paused=True,
+        ),
+        identity,
+    )
+    assert submitted.status == "submitted", f"the fixture's pause must await approval; it answered {submitted.status}"
+    step = WorkflowRepository(MediaBuyFactory._meta.sqlalchemy_session, tenant.tenant_id).get_step_by_id(
+        submitted.task_id
+    )
+    return SeededBuy(tenant, principal, media_buy, step.context_id, step.step_id), identity
+
+
+def _task_as_buyer(task_id: str, identity: AccountIdentity) -> GetTaskStatusResponse:
+    """What ``get_task_status`` answers the buyer for *task_id*, with its result."""
+    return asyncio.run(_get_task_status_impl(GetTaskStatusRequest(task_id=task_id, include_result=True), identity))
+
+
+class TestWorkflowDecisionOnMediaBuyUpdate:
+    """The seller's decision on a submitted ``update_media_buy`` reaches the buy and the buyer's task.
+
+    A seller that approves updates by hand answers a pause with a ``submitted`` task and
+    applies nothing. Approving that task's step applies the stored request: the ad server is
+    asked to pause, the buy reads paused, and the task is ``completed`` with the update's
+    result (AdCP enums/task-status.json: "Task has been successfully completed"). Rejecting it
+    changes nothing on the buy and the task is ``rejected`` ("The agent declined the request").
+
+    Nothing of ours is patched: the route, the update, both units of work and the Mock
+    adapter run for real.
+    """
+
+    def test_approving_a_submitted_pause_pauses_the_buy_and_completes_the_task(self, client, factory_session):
+        seeded, buyer = _submit_pause_for_approval()
+        _auth_session(client, seeded.tenant_id)
+        assert _task_as_buyer(seeded.step_id, buyer).status == "input-required"
+
+        response = client.post(
+            f"/tenant/{seeded.tenant_id}/workflows/{seeded.context_id}/steps/{seeded.step_id}/approve",
+            content_type="application/json",
+            json={},
+        )
+        assert response.status_code == 200, response.data
+
+        factory_session.expire_all()
+        media_buy = MediaBuyRepository(factory_session, seeded.tenant_id).get_by_id(seeded.media_buy_id)
+        assert media_buy.is_paused is True, "the seller approved the pause, and the buy is still not paused"
+
+        task = _task_as_buyer(seeded.step_id, buyer)
+        assert task.status == "completed", f"the seller approved the pause, and the buyer's task reads {task.status}"
+        assert task.result is not None
+        assert (task.result["media_buy_id"], task.result["media_buy_status"]) == (seeded.media_buy_id, "paused")
+
+    def test_approving_a_submitted_pause_pauses_the_line_item_in_google_ad_manager(self, client, factory_session):
+        """The real GoogleAdManager adapter runs; only Google's SOAP client is stood in.
+
+        The adapter asks for the seller's approval of an update itself, as the tool does.
+        The approval is given once, so the approved pause reaches the line item.
+        """
+        gam = stub_gam_client(line_items=[gam_line_item("booked package", item_id="7000001")])
+        with patch(_GAM_CLIENT, return_value=gam):
+            seeded, buyer = _submit_pause_for_approval(gam_line_item_id="7000001")
+            _auth_session(client, seeded.tenant_id)
+            line_item_updates = gam.GetService("LineItemService").updateLineItems
+            line_item_updates.assert_not_called()
+
+            response = client.post(
+                f"/tenant/{seeded.tenant_id}/workflows/{seeded.context_id}/steps/{seeded.step_id}/approve",
+                content_type="application/json",
+                json={},
+            )
+        assert response.status_code == 200, response.data
+
+        sent = [(item["id"], item["status"]) for call in line_item_updates.call_args_list for item in call.args[0]]
+        assert sent == [("7000001", "PAUSED")], f"Google Ad Manager was sent {sent}"
+        assert _task_as_buyer(seeded.step_id, buyer).status == "completed"
+
+    def test_approving_a_submitted_pause_from_the_media_buy_page_applies_it_too(self, client, factory_session):
+        """The media buy detail page approves the same step through its own route."""
+        seeded, buyer = _submit_pause_for_approval()
+        _auth_session(client, seeded.tenant_id)
+
+        response = client.post(
+            f"/tenant/{seeded.tenant_id}/media-buy/{seeded.media_buy_id}/approve", data={"action": "approve"}
+        )
+        assert response.status_code == 302, response.data
+
+        factory_session.expire_all()
+        media_buy = MediaBuyRepository(factory_session, seeded.tenant_id).get_by_id(seeded.media_buy_id)
+        task = _task_as_buyer(seeded.step_id, buyer)
+        assert (media_buy.is_paused, task.status) == (True, "completed")
+
+    def test_approving_a_pause_of_a_buy_canceled_meanwhile_fails_the_task(self, client, factory_session):
+        """An approved update the buy no longer accepts is reported to the seller and ends the task ``failed``."""
+        seeded, buyer = _submit_pause_for_approval()
+        _auth_session(client, seeded.tenant_id)
+        MediaBuyRepository(factory_session, seeded.tenant_id).update_status(
+            seeded.media_buy_id, PersistedMediaBuyStatus.CANCELED
+        )
+        factory_session.commit()
+
+        response = client.post(
+            f"/tenant/{seeded.tenant_id}/workflows/{seeded.context_id}/steps/{seeded.step_id}/approve",
+            content_type="application/json",
+            json={},
+        )
+        assert response.status_code == 500, response.data
+        assert response.get_json()["success"] is False
+
+        factory_session.expire_all()
+        media_buy = MediaBuyRepository(factory_session, seeded.tenant_id).get_by_id(seeded.media_buy_id)
+        assert (media_buy.status, media_buy.is_paused) == ("canceled", False)
+        assert _task_as_buyer(seeded.step_id, buyer).status == "failed"
+
+    def test_rejecting_a_submitted_pause_leaves_the_buy_serving_and_rejects_the_task(self, client, factory_session):
+        seeded, buyer = _submit_pause_for_approval()
+        _auth_session(client, seeded.tenant_id)
+
+        response = client.post(
+            f"/tenant/{seeded.tenant_id}/workflows/{seeded.context_id}/steps/{seeded.step_id}/reject",
+            content_type="application/json",
+            json={"reason": "Not during the launch week"},
+        )
+        assert response.status_code == 200, response.data
+
+        factory_session.expire_all()
+        media_buy = MediaBuyRepository(factory_session, seeded.tenant_id).get_by_id(seeded.media_buy_id)
+        assert (media_buy.status, media_buy.is_paused) == ("active", False)
+
+        task = _task_as_buyer(seeded.step_id, buyer)
+        assert (task.status, task.message) == ("rejected", "Not during the launch week")
