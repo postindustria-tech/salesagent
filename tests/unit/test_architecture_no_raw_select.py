@@ -207,7 +207,7 @@ ALLOWLIST: set[tuple[str, str]] = {
     # removed as fixed while all four of its raw selects remained. The finder resolves
     # aliases now, so they are debt that shows rather than debt that hides.
     ("src/routes/health.py", "debug_db_state"),
-    ("src/core/tools/media_buy_update.py", "_update_media_buy_impl"),
+    ("src/core/tools/media_buy_update.py", "_update_media_buy"),
     # ── Admin services / utils ──
     ("src/admin/domain_access.py", "ensure_user_in_tenant"),
     ("src/admin/domain_access.py", "find_tenant_by_authorized_domain"),

@@ -13,7 +13,9 @@ from src.core.database.models import Context
 from src.core.database.repositories import MediaBuyRepository
 from src.core.database.repositories.principal import PrincipalRepository
 from src.core.database.repositories.workflow import WorkflowRepository
+from src.core.exceptions import AdCPSalesAgentError
 from src.core.tools.media_buy_create import ApprovalOutcome
+from src.core.tools.media_buy_update import execute_approved_media_buy_update
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +159,15 @@ def approve_workflow_step(tenant_id, workflow_id, step_id):
             user_info = session.get("user", {})
             user_email = user_info.get("email", "system") if isinstance(user_info, dict) else str(user_info)
 
+            # Read before the status write below: only a step that awaited the seller's
+            # approval has an update to apply.
+            awaiting = workflow_repo.get_step_by_id(step_id)
+            approves_update = (
+                awaiting is not None
+                and awaiting.status == "requires_approval"
+                and awaiting.tool_name == "update_media_buy"
+            )
+
             step = workflow_repo.update_status(
                 step_id,
                 status="approved",
@@ -202,6 +213,14 @@ def approve_workflow_step(tenant_id, workflow_id, step_id):
 
                     logger.info(f"[APPROVAL] Media buy {media_buy_id} successfully created in adapter")
                     flash("Workflow step approved and media buy created successfully", "success")
+                elif approves_update:
+                    # The buyer's update_media_buy waited for this approval: apply it now.
+                    try:
+                        execute_approved_media_buy_update(step_id, tenant_id)
+                    except AdCPSalesAgentError as update_error:
+                        logger.error(f"[APPROVAL] Approved update of {media_buy_id} failed: {update_error}")
+                        return jsonify({"success": False, "error": update_error.message}), 500
+                    flash("Workflow step approved and media buy updated successfully", "success")
                 else:
                     logger.warning(
                         f"[APPROVAL] Media buy not executed: media_buy={media_buy is not None}, status={media_buy.status if media_buy else 'N/A'}"
