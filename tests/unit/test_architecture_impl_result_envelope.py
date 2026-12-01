@@ -29,9 +29,11 @@ _IMPLS = [
     # shape the harness (_parse_update_rest_response), the A2A server and the
     # submitted-envelope tests are built on. Submitted is pinned as a bare
     # type so the unwrapped variant cannot silently return.
+    # The update's returns are in the service the impl delegates to: the impl is one
+    # call, and the admin's approval of a submitted update runs the same service.
     (
         "media_buy_update.py",
-        "_update_media_buy_impl",
+        "_update_media_buy",
         "UpdateMediaBuyResult",
         {"UpdateMediaBuySuccess", "UpdateMediaBuyError", "UpdateMediaBuySubmitted"},
     ),
