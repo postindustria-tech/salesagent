@@ -759,6 +759,36 @@ def approve_media_buy_through_writer(media_buy_id: str, tenant_id: str, *, appro
     return approval
 
 
+def approve_media_buy_update_through_writer(
+    step_id: str, tenant_id: str, *, approved_by: str
+) -> AdCPSalesAgentError[Any] | None:
+    """Approve a submitted ``update_media_buy`` step through its single writer and report it to the user.
+
+    The update's counterpart of :func:`approve_media_buy_through_writer`, for the same
+    reason: the call, what a refusal does and what the user is told exist once, and each
+    route is left with its own ``return``. The route does not write the step: the writer
+    claims it, records ``approved_by`` on it and ends it.
+
+    Returns the refusal, or ``None`` when the update was applied. A JSON route answers a
+    refusal with its ``message`` and its own ``status_code``.
+    """
+    from flask import flash
+
+    from src.core.exceptions import AdCPSalesAgentError
+    from src.core.tools.media_buy_update import execute_approved_media_buy_update
+
+    try:
+        execute_approved_media_buy_update(step_id, tenant_id, approved_by=approved_by)
+    except AdCPSalesAgentError as refusal:
+        logger.error(
+            "[APPROVAL] update_media_buy step %s was not applied: %s", log_safe(step_id), log_safe(refusal.error_code)
+        )
+        flash(f"Media buy update not applied: {refusal.message}", "error")
+        return refusal
+    flash("Media buy update approved and applied successfully", "success")
+    return None
+
+
 def approval_error_lines(error: AdCPSalesAgentError[Any]) -> list[str]:
     """The seller's lines for an approval's typed error: its code and message, the field it names, each problem.
 

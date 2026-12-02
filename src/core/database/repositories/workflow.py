@@ -219,6 +219,11 @@ _NEWEST_FIRST = StepOrder()
 #: runs, so the writer finds the step in that status and must still be able to close it.
 _ENDED_STEP_STATUSES = ("completed", "failed", "rejected")
 
+#: The statuses a step waits for the seller's approval in. The tools write
+#: ``requires_approval``; ``pending_approval`` is the older spelling the admin's approve
+#: routes have always accepted beside it.
+_AWAITING_APPROVAL_STATUSES = ("requires_approval", "pending_approval")
+
 
 class WorkflowRepository(Repository):
     """Tenant-scoped data access for WorkflowStep and ObjectWorkflowMapping.
@@ -651,6 +656,27 @@ class WorkflowRepository(Repository):
             response_data=result.model_dump(mode="json") if result is not None else None,
             error_message=error_message,
         )
+
+    def claim_for_approval(self, step_id: str) -> bool:
+        """Move a step that awaits the seller's approval to ``approved``, once.
+
+        One conditional UPDATE within the tenant, so an approval is used once: of two
+        concurrent approvals the second waits on the row, then matches nothing. Returns
+        False, and writes nothing, when the step is missing, belongs to another tenant, or
+        does not await approval (``_AWAITING_APPROVAL_STATUSES``); a step that ended or was
+        already approved is never moved back to ``approved``.
+        Does NOT commit — the caller handles that.
+        """
+        claimed = self._session.execute(
+            update(WorkflowStep)
+            .where(
+                WorkflowStep.step_id == step_id,
+                WorkflowStep.status.in_(_AWAITING_APPROVAL_STATUSES),
+                WorkflowStep.context_id.in_(select(DBContext.context_id).where(DBContext.tenant_id == self._tenant_id)),
+            )
+            .values(status="approved")
+        )
+        return type_cast("CursorResult[Any]", claimed).rowcount == 1
 
     def update_status(
         self,

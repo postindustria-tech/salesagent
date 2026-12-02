@@ -1,14 +1,19 @@
-"""Guard: _update_media_buy_impl must return UpdateMediaBuyResult, not bare domain types.
+"""Guard: update_media_buy must return UpdateMediaBuyResult, not bare domain types.
 
-_update_media_buy_impl must wrap every return path in UpdateMediaBuyResult so
+Every return path of the update must be wrapped in UpdateMediaBuyResult so
 wire transports (MCP/A2A/REST) surface ProtocolEnvelope.status as the root
 'status' field. Returning bare UpdateMediaBuySuccess or UpdateMediaBuyError
 breaks then_response_status assertions in BDD tests.
 
-This guard ensures:
-1. _update_media_buy_impl has return annotation UpdateMediaBuyResult
+The update is two functions, and both are pinned: ``_update_media_buy_impl`` is the
+function the registry row names, so its annotation is what the transports are typed by;
+``_update_media_buy`` is the service it delegates to, which holds the return paths (the
+admin's approval of a submitted update runs the same service).
+
+This guard ensures, for each of the two:
+1. the return annotation is UpdateMediaBuyResult
 2. No direct `return UpdateMediaBuySuccess(...)` or `return UpdateMediaBuyError(...)`
-   exists inside _update_media_buy_impl (only wrapped inside UpdateMediaBuyResult(response=...))
+   exists inside it (only wrapped inside UpdateMediaBuyResult(response=...))
 
 """
 
@@ -29,8 +34,14 @@ _IMPLS = [
     # shape the harness (_parse_update_rest_response), the A2A server and the
     # submitted-envelope tests are built on. Submitted is pinned as a bare
     # type so the unwrapped variant cannot silently return.
-    # The update's returns are in the service the impl delegates to: the impl is one
-    # call, and the admin's approval of a submitted update runs the same service.
+    # Two rows: the impl the registry row names, and the service it delegates to, which
+    # holds the returns (the admin's approval of a submitted update runs the same service).
+    (
+        "media_buy_update.py",
+        "_update_media_buy_impl",
+        "UpdateMediaBuyResult",
+        {"UpdateMediaBuySuccess", "UpdateMediaBuyError", "UpdateMediaBuySubmitted"},
+    ),
     (
         "media_buy_update.py",
         "_update_media_buy",

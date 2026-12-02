@@ -35,7 +35,8 @@ Both allowlists are keyed (file, function, ORDINAL-within-function), not
 entry, and a line-based key went stale on any edit above the handler.
 
 Detection for rule 1 (AST): inside functions named ``*_impl`` under
-``src/core/tools/``, an ``except`` handler that sits directly in a
+``src/core/tools/``, and the services in ``IMPL_BODY_SERVICES`` that hold the body of an
+``_impl`` that only delegates, an ``except`` handler that sits directly in a
 ``for``/``while`` loop (not nested inside another handler) is a violation when
 it:
 
@@ -69,6 +70,17 @@ from tests.unit._architecture_helpers import (
 )
 
 SCAN_DIRS = [REPO_ROOT / "src/core/tools"]
+
+#: Services that hold the body of an ``_impl`` that is only a delegate. Both rules grade
+#: them as they grade an ``_impl``: a body that moves out of its ``_impl`` must not move
+#: out of this guard. ``_update_media_buy`` is ``_update_media_buy_impl``'s body; the
+#: admin's approval of a submitted update runs it too.
+IMPL_BODY_SERVICES = frozenset({"_update_media_buy"})
+
+
+def _is_graded(func_name: str) -> bool:
+    """True for an ``_impl`` and for a service that holds an ``_impl``'s body."""
+    return func_name.endswith("_impl") or func_name in IMPL_BODY_SERVICES
 
 
 def _ordinal_keys(found: list[tuple[str, str, int]]) -> list[tuple[str, str, int]]:
@@ -174,7 +186,7 @@ def find_silent_loop_handlers(tree: ast.Module, relpath: str) -> list[tuple[str,
         if isinstance(node, ast.For | ast.AsyncFor | ast.While):
             in_loop = True
         if isinstance(node, ast.ExceptHandler):
-            if in_loop and not in_handler and func_name.endswith("_impl") and _handler_is_silent(node):
+            if in_loop and not in_handler and _is_graded(func_name) and _handler_is_silent(node):
                 violations.append((relpath, func_name, node.lineno))
             in_handler = True
         for child in ast.iter_child_nodes(node):
@@ -339,6 +351,20 @@ class TestNoSilentLoopFailuresInImpl:
             lambda tree: [line for _, _, line in find_silent_loop_handlers(tree, "<snippet>")],
             snippets=KNOWN_BAD_SNIPPETS,
         )
+
+    @pytest.mark.arch_guard
+    def test_detector_grades_every_service_that_holds_an_impl_body(self):
+        """A body moved out of its ``_impl`` is still graded, and the service still exists."""
+        for service in IMPL_BODY_SERVICES:
+            moved = KNOWN_BAD_SNIPPETS["log-and-continue"].replace("_bar_impl", service)
+            assert find_silent_loop_handlers(ast.parse(moved), "<snippet>"), f"{service} is not graded"
+        defined = {
+            node.name
+            for tree, _ in iter_module_trees(SCAN_DIRS)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        }
+        assert IMPL_BODY_SERVICES <= defined, f"stale entries: {sorted(IMPL_BODY_SERVICES - defined)}"
 
     @pytest.mark.arch_guard
     def test_detector_passes_known_good_snippets(self):
@@ -613,7 +639,7 @@ def find_silent_advisory_handlers(tree: ast.Module, relpath: str) -> list[tuple[
     for func in ast.walk(tree):
         if not isinstance(func, ast.FunctionDef | ast.AsyncFunctionDef):
             continue
-        if not func.name.endswith("_impl"):
+        if not _is_graded(func.name):
             continue
         names = _advisory_list_names(func)
         if not names and not _returns_response_with_errors(func):

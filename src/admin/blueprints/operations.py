@@ -8,16 +8,19 @@ from adcp.types import GeneratedTaskStatus as AdcpTaskStatus
 from flask import Blueprint, request
 from sqlalchemy import select
 
-from src.admin.utils import approve_media_buy_through_writer, require_tenant_access
+from src.admin.utils import (
+    approve_media_buy_through_writer,
+    approve_media_buy_update_through_writer,
+    require_tenant_access,
+)
 from src.core.database.models import PersistedMediaBuyStatus, PushNotificationConfig
 from src.core.database.repositories.media_buy import MediaBuyRepository
 from src.core.database.repositories.principal import PrincipalRepository
 from src.core.errors.details import RejectionReasonDetails
-from src.core.exceptions import AdCPMediaBuyRejectedError, AdCPSalesAgentError
+from src.core.exceptions import AdCPMediaBuyRejectedError
 from src.core.operator_errors import best_effort
 from src.core.schemas import CreateMediaBuyError, CreateMediaBuySuccess, Error, Package
 from src.core.tools.media_buy_create import ApprovalOutcome
-from src.core.tools.media_buy_update import execute_approved_media_buy_update
 from src.core.webhooks.delivery import WebhookTaskContext
 from src.services.protocol_webhook_service import get_protocol_webhook_service
 
@@ -342,6 +345,9 @@ def approve_media_buy(tenant_id, media_buy_id, **kwargs):
                 ObjectWorkflowMapping.object_id == media_buy_id,
                 WorkflowStep.status.in_(["requires_approval", "pending_approval"]),
             )
+            # Oldest first, so the choice among several waiting steps is the same every
+            # time: the buy's own approval comes before an update submitted after it.
+            .order_by(WorkflowStep.created_at.asc(), WorkflowStep.step_id.asc())
         )
         step = db_session.scalars(stmt).first()
 
@@ -379,8 +385,16 @@ def approve_media_buy(tenant_id, media_buy_id, **kwargs):
             }
 
         if action == "approve":
-            step.status = "approved"
-            step.updated_at = datetime.now(UTC)
+            # The step decides what its approval applies, before the buy's status is read:
+            # an update's step applies the update, also on a buy that awaits its own approval.
+            if step_data["tool_name"] == "update_media_buy":
+                approve_media_buy_update_through_writer(step_data["step_id"], tenant_id, approved_by=user_email)
+                return redirect(url_for("operations.media_buy_detail", tenant_id=tenant_id, media_buy_id=media_buy_id))
+
+            # An approval is used once: of two concurrent requests, one claims the step.
+            if not WorkflowRepository(db_session, tenant_id).claim_for_approval(step.step_id):
+                flash("No pending approval found for this media buy", "warning")
+                return redirect(url_for("operations.media_buy_detail", tenant_id=tenant_id, media_buy_id=media_buy_id))
 
             # Atomic tenant-scoped append (salesagent-pgqs): the old
             # whole-list write-back erased concurrent comments.
@@ -443,15 +457,6 @@ def approve_media_buy(tenant_id, media_buy_id, **kwargs):
                     )
 
                 flash("Media buy approved and order created successfully", "success")
-            elif step_data["tool_name"] == "update_media_buy":
-                # The buyer's update_media_buy waited for this approval: apply it now.
-                try:
-                    execute_approved_media_buy_update(step_data["step_id"], tenant_id)
-                except AdCPSalesAgentError as update_error:
-                    logger.error(f"[APPROVAL] Approved update of {media_buy_id} failed: {update_error}")
-                    flash(f"Media buy update approved but not applied: {update_error.message}", "error")
-                else:
-                    flash("Media buy update approved and applied successfully", "success")
             else:
                 db_session.commit()
                 flash("Media buy approved successfully", "success")

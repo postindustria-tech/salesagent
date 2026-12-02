@@ -7,16 +7,19 @@ from flask import Blueprint, flash, jsonify, redirect, render_template, session,
 from sqlalchemy import select
 
 from src.admin.form_validation import json_object_body
-from src.admin.utils import approval_refusal, approve_media_buy_through_writer, require_tenant_access
+from src.admin.utils import (
+    approval_refusal,
+    approve_media_buy_through_writer,
+    approve_media_buy_update_through_writer,
+    require_tenant_access,
+)
 from src.admin.utils.audit_decorator import log_admin_action
 from src.core.database.database_session import get_db_session
 from src.core.database.models import Context
 from src.core.database.repositories import MediaBuyRepository
 from src.core.database.repositories.principal import PrincipalRepository
 from src.core.database.repositories.workflow import WorkflowRepository
-from src.core.exceptions import AdCPSalesAgentError
 from src.core.tools.media_buy_create import ApprovalOutcome
-from src.core.tools.media_buy_update import execute_approved_media_buy_update
 from src.core.webhooks.write_only import scrub_webhook_secrets
 
 logger = logging.getLogger(__name__)
@@ -145,6 +148,18 @@ def review_workflow_step(tenant_id, workflow_id, step_id):
         )
 
 
+def _approve_media_buy_update_step(step_id: str, tenant_id: str, *, approved_by: str):
+    """This route's JSON answer for the approval of a submitted ``update_media_buy`` step.
+
+    A refusal answers with its own message and HTTP status: a business refusal is not a
+    server fault.
+    """
+    refusal = approve_media_buy_update_through_writer(step_id, tenant_id, approved_by=approved_by)
+    if refusal is not None:
+        return jsonify({"success": False, "error": refusal.message}), refusal.status_code
+    return jsonify({"success": True}), 200
+
+
 @workflows_bp.route("/<tenant_id>/workflows/<workflow_id>/steps/<step_id>/approve", methods=["POST"])
 @require_tenant_access()
 @log_admin_action("approve_workflow_step")
@@ -157,14 +172,17 @@ def approve_workflow_step(tenant_id, workflow_id, step_id):
         user_info = session.get("user", {})
         user_email = user_info.get("email", "system") if isinstance(user_info, dict) else str(user_info)
 
-        # Read before the status write below: only a step that awaited the seller's
-        # approval has an update to apply.
-        awaiting = workflow_repo.get_step_by_id(step_id)
-        approves_update = (
-            awaiting is not None and awaiting.status == "requires_approval" and awaiting.tool_name == "update_media_buy"
-        )
+        step = workflow_repo.require(workflow_repo.get_step_by_id, step_id)
 
-        workflow_repo.require(workflow_repo.update_status, step_id, status="approved")
+        # The step decides what its approval applies, before the buy's status is read:
+        # an update's step applies the update, also on a buy that awaits its own approval.
+        if step.tool_name == "update_media_buy":
+            return _approve_media_buy_update_step(step_id, tenant_id, approved_by=user_email)
+
+        # An approval is used once: a step that ended, or that another request already
+        # approved, is not moved back to ``approved``.
+        if not workflow_repo.claim_for_approval(step_id):
+            return jsonify({"success": False, "error": "Workflow step is not awaiting approval"}), 409
 
         db.commit()
 
@@ -203,14 +221,6 @@ def approve_workflow_step(tenant_id, workflow_id, step_id):
 
                 logger.info(f"[APPROVAL] Media buy {media_buy_id} successfully created in adapter")
                 flash("Workflow step approved and media buy created successfully", "success")
-            elif approves_update:
-                # The buyer's update_media_buy waited for this approval: apply it now.
-                try:
-                    execute_approved_media_buy_update(step_id, tenant_id)
-                except AdCPSalesAgentError as update_error:
-                    logger.error(f"[APPROVAL] Approved update of {media_buy_id} failed: {update_error}")
-                    return jsonify({"success": False, "error": update_error.message}), 500
-                flash("Workflow step approved and media buy updated successfully", "success")
             else:
                 logger.warning(
                     f"[APPROVAL] Media buy not executed: media_buy={media_buy is not None}, status={media_buy.status if media_buy else 'N/A'}"

@@ -15,6 +15,8 @@ Each test class maps to one beads bug.
 import ast
 from pathlib import Path
 
+import pytest
+
 from tests.unit._architecture_helpers import extract_select_calls
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -84,26 +86,36 @@ def _extract_select_calls(
 class TestMediaBuyUpdateTenantIsolation:
     """: media_buy_update.py MediaBuy queries missing tenant_id.
 
-    After UoW migration , _update_media_buy_impl uses
+    After UoW migration , the update uses
     MediaBuyUoW which provides a tenant-scoped MediaBuyRepository.
     All MediaBuy queries go through the repository — no raw select(MediaBuy) calls remain.
+
+    The update's code is in three functions: the ``_update_media_buy`` service holds the
+    body, ``_update_media_buy_impl`` delegates to it, and
+    ``execute_approved_media_buy_update`` replays an approved request through it. All three
+    are graded, so the scan follows the code wherever it sits among them.
     """
 
-    def test_update_impl_uses_repository_not_raw_select(self):
-        """_update_media_buy_impl must use MediaBuyUoW, not raw select(MediaBuy).
+    @pytest.mark.parametrize(
+        "func_name", ["_update_media_buy", "_update_media_buy_impl", "execute_approved_media_buy_update"]
+    )
+    def test_update_impl_uses_repository_not_raw_select(self, func_name):
+        """The update must use MediaBuyUoW, not raw select(MediaBuy).
 
         After UoW migration, MediaBuy access goes through tenant-scoped
         MediaBuyRepository. Verify no raw select(MediaBuy) calls remain
         in the function (they would bypass tenant isolation).
         """
+        source = (ROOT / "src/core/tools/media_buy_update.py").read_text(encoding="utf-8")
+        assert f"def {func_name}(" in source, f"{func_name} is gone: point this guard at the code that replaced it"
         selects = _extract_select_calls(
             "src/core/tools/media_buy_update.py",
-            "_update_media_buy_impl",
+            func_name,
         )
 
         mediabuy_selects = [s for s in selects if s["model"] in ("MediaBuy", "MediaBuyModel")]
         assert not mediabuy_selects, (
-            f"Found {len(mediabuy_selects)} raw select(MediaBuy) call(s) in _update_media_buy_impl. "
+            f"Found {len(mediabuy_selects)} raw select(MediaBuy) call(s) in {func_name}. "
             f"After UoW migration, all MediaBuy queries should go through MediaBuyRepository. "
             f"Raw select() calls bypass the tenant-scoped repository."
         )
