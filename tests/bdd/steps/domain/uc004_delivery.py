@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -28,6 +29,7 @@ from tests.bdd.steps._outcome_helpers import (
     wire_advisory_errors,
     wire_entry,
     wire_field,
+    wire_lookup,
 )
 from tests.bdd.steps.generic._dispatch import dispatch_request
 from tests.bdd.steps.generic._table import rows as table_rows
@@ -239,6 +241,36 @@ def given_media_buy_with_status(ctx: dict, mb_id: str, owner: str, status: str) 
         "status": status,
     }
     _ensure_media_buy_in_db(ctx, mb_id, owner, status)
+
+
+_RELATIVE_DAY = r"\d+ days (?:ago|from now)"
+
+
+def _relative_day(phrase: str) -> date:
+    """The calendar day a "<n> days ago" / "<n> days from now" phrase names, counted from today (UTC)."""
+    offset = timedelta(days=int(phrase.split()[0]))
+    today = datetime.now(UTC).date()
+    return today - offset if phrase.endswith("ago") else today + offset
+
+
+@given(
+    parsers.re(
+        r'a serving media buy "(?P<mb_id>[^"]+)" of "(?P<owner>[^"]+)" whose flight runs '
+        rf"from (?P<first_day>{_RELATIVE_DAY}) to (?P<last_day>{_RELATIVE_DAY})"
+    )
+)
+def given_serving_media_buy_with_flight(ctx: dict, mb_id: str, owner: str, first_day: str, last_day: str) -> None:
+    """A buy stored in the serving state ("active") whose flight is placed relative to today.
+
+    The stored status is the same in every phase; only the flight differs. That is the buy
+    whose reported status the seller derives from the calendar, so the scenario can place
+    today before, inside or after the flight without naming a date that goes stale.
+    """
+    flight = (_relative_day(first_day), _relative_day(last_day))
+    ctx.setdefault("media_buys", {})[mb_id] = {"media_buy_id": mb_id, "owner": owner, "flight": flight}
+    _ensure_media_buy_in_db(
+        ctx, mb_id, owner, "active", start_date=flight[0].isoformat(), end_date=flight[1].isoformat()
+    )
 
 
 @given(
@@ -1381,6 +1413,40 @@ def when_request_date_range(ctx: dict, start: str, end: str) -> None:
     dispatch_request(ctx, start_date=start, end_date=end)
 
 
+def _flight_period(ctx: dict, mb_id: str, period: str) -> dict[str, str]:
+    """The start_date/end_date a buyer sends for *period* of the flight the Given placed.
+
+    ``end_date`` is exclusive (get-media-buy-delivery-request.json), so the whole flight
+    ends on the day AFTER its last day.
+    """
+    first_day, last_day = ctx["media_buys"][mb_id]["flight"]
+    end_day = first_day if period == "the first day of its flight" else last_day
+    return {"start_date": first_day.isoformat(), "end_date": (end_day + timedelta(days=1)).isoformat()}
+
+
+@when(
+    parsers.re(
+        r'the Buyer Agent requests the delivery of "(?P<mb_id>[^"]+)" '
+        r"for (?P<period>its whole flight|the first day of its flight)"
+    )
+)
+def when_request_single_mb_for_flight_period(ctx: dict, mb_id: str, period: str) -> None:
+    """Request one buy's delivery for a reporting period placed on its own flight."""
+    ctx["requested_media_buy_ids"] = [mb_id]
+    dispatch_request(ctx, media_buy_ids=[mb_id], **_flight_period(ctx, mb_id, period))
+
+
+@when(
+    parsers.re(
+        r'the Buyer Agent requests the delivery of buys with status "(?P<status>[^"]+)" '
+        r'for the whole flight of "(?P<mb_id>[^"]+)"'
+    )
+)
+def when_request_status_filter_for_whole_flight(ctx: dict, status: str, mb_id: str) -> None:
+    """Request by status_filter alone (no ids) for the whole flight of the buy the Given placed."""
+    dispatch_request(ctx, status_filter=[status], **_flight_period(ctx, mb_id, "its whole flight"))
+
+
 @when(parsers.parse('the Buyer Agent requests delivery metrics with start_date "{start}" and no end_date'))
 def when_request_start_only(ctx: dict, start: str) -> None:
     """Request with start_date only."""
@@ -2274,6 +2340,19 @@ def then_notification_type(ctx: dict, ntype: str) -> None:
     assert payload.get("notification_type") == ntype, (
         f"Expected notification_type={ntype!r}, got {payload.get('notification_type')!r}"
     )
+
+
+@then(parsers.parse('the response notification_type should not be "{ntype}"'))
+def then_response_notification_type_is_not(ctx: dict, ntype: str) -> None:
+    """The polled response does not carry this notification_type.
+
+    Read off the wire. The field is "only present in webhook deliveries"
+    (get-media-buy-delivery-response.json), so its absence satisfies this step too: the
+    step grades the one value the response must not claim, and takes no position on
+    whether a polled response carries the field at all.
+    """
+    actual = wire_lookup(ctx, "notification_type")
+    assert actual != ntype, f"Response claims notification_type={ntype!r} for {wire_field(ctx, 'media_buy_deliveries')}"
 
 
 @then(parsers.re(r"the payload (?P<next_expected>.+) include next_expected_at"))
