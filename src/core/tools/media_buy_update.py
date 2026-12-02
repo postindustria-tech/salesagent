@@ -26,6 +26,7 @@ from src.core.tools.media_buy_list import _compute_status
 if TYPE_CHECKING:
     from src.core.database.models import MediaBuy
 
+from pydantic import ValidationError
 from sqlalchemy import select
 
 from src.core.exceptions import (
@@ -33,6 +34,7 @@ from src.core.exceptions import (
     AdCPBudgetExceededError,
     AdCPBudgetTooLowError,
     AdCPCapabilityNotSupportedError,
+    AdCPConfigurationError,
     AdCPConflictError,
     AdCPContextNotFoundError,
     AdCPCreativeNotFoundError,
@@ -860,24 +862,47 @@ def _update_media_buy_impl(
     return _update_media_buy(req, identity)
 
 
-def execute_approved_media_buy_update(step_id: str, tenant_id: str) -> UpdateMediaBuyResult:
-    """Apply the ``update_media_buy`` request a seller approved, and end the buyer's task.
+def execute_approved_media_buy_update(step_id: str, tenant_id: str, *, approved_by: str) -> UpdateMediaBuyResult:
+    """Approve a submitted ``update_media_buy`` step, apply its request, and end the buyer's task.
 
     A seller that approves updates by hand answers the buyer with a submitted task and
     applies nothing; the task's workflow step keeps the request (``request_data``). Every
-    admin approval route calls this once the seller approves that step. The stored request
-    runs through the same update the tool runs, as the buy's owner on the buy's account,
-    without asking for the approval a second time. The step ends ``completed`` with the
-    update's result, which is the task's terminal result (update-media-buy-response.json,
-    UpdateMediaBuySubmitted: "the updated media buy state lands in the terminal result,
-    not this envelope"). An update that is refused now, for example because the buy was
-    canceled while the request waited, ends the step ``failed`` and raises.
+    admin approval route calls this when the seller approves that step, and this is the
+    one place the step becomes ``approved``.
+
+    The approval is a claim, and it is used once. The step is resolved in ``tenant_id``
+    (``AdCPTaskNotFoundError`` otherwise). A step that is not an ``update_media_buy`` step,
+    or that does not await approval (it ended, or another approval claimed it first), is
+    refused with ``AdCPConflictError`` and nothing is written. The claim and the comment
+    that names ``approved_by`` commit together, before the update runs.
+
+    The stored request then runs through the same update the tool runs, as the buy's owner
+    on the buy's account, without asking for the approval a second time. The step ends
+    ``completed`` with the update's result, which is the task's terminal result
+    (update-media-buy-response.json, UpdateMediaBuySubmitted: "the updated media buy state
+    lands in the terminal result, not this envelope"). An update that is refused now, for
+    example because the buy was canceled while the request waited, ends the step ``failed``
+    and raises. So does a stored request this version can no longer read
+    (``AdCPConfigurationError``: the seller's store, nothing the buyer can correct).
     """
+    with MediaBuyUoW(tenant_id) as uow:
+        assert uow.workflows is not None
+        step = uow.workflows.get_by_step_id_or_raise(step_id)
+        if step.tool_name != "update_media_buy" or not uow.workflows.claim_for_approval(step_id):
+            raise AdCPConflictError(details=ConflictDetails(step_id=step_id, status=step.status))
+        uow.workflows.append_comment(step_id, user=approved_by, text="Approved")
+        stored_request = step.request_data
+
+    # From here the step is this tenant's and this call's: a failure ends it ``failed``.
     try:
+        try:
+            req = UpdateMediaBuyRequest.model_validate(stored_request)
+        except ValidationError as validation_error:
+            raise AdCPConfigurationError(
+                details=ConfigurationDetails(step_id=step_id), internal_detail=validation_error
+            ) from validation_error
         with MediaBuyUoW(tenant_id) as uow:
-            assert uow.workflows is not None
             assert uow.media_buys is not None
-            req = UpdateMediaBuyRequest.model_validate(uow.workflows.get_by_step_id_or_raise(step_id).request_data)
             media_buy = uow.media_buys.get_by_id_or_raise(req.media_buy_id)
             principal_id, account_id = media_buy.principal_id, media_buy.account_id
         if account_id is None:
@@ -898,23 +923,24 @@ def _update_media_buy(
     *,
     approved_step_id: str | None = None,
 ) -> UpdateMediaBuyResult:
-    """Shared implementation for update_media_buy (used by both MCP and A2A).
+    """The ``update_media_buy`` service: the one update, for the tool and for an approved step.
 
-    ``approved_step_id`` is the workflow step of a request the seller already approved
-    (``execute_approved_media_buy_update``): the update is applied under that step instead
-    of a new one, and no approval is asked for.
-
-    Callers construct the validated UpdateMediaBuyRequest at their boundary
-    (MCP wrapper from typed FastMCP params, A2A raw from dict params).
+    ``_update_media_buy_impl`` calls it with the request the boundary validated, for every
+    transport. ``execute_approved_media_buy_update`` calls it with the stored request of a
+    step the seller approved.
 
     Uses a single MediaBuyUoW for the entire operation — one session, one transaction.
 
     Args:
-        req: Validated UpdateMediaBuyRequest with all protocol fields
-        identity: ResolvedIdentity with principal/tenant info (transport-agnostic)
+        req: The validated request.
+        identity: The buy's owner on the buy's account.
+        approved_step_id: The workflow step of a request the seller already approved. The
+            update is applied under that step instead of a new one, and no approval is
+            asked for. ``None`` for a request from the tool.
 
     Returns:
-        UpdateMediaBuyResponse with updated media buy details
+        The ``UpdateMediaBuyResult`` envelope: the applied update, or the submitted task
+        when the seller approves updates by hand.
     """
     # One entry per package this update MODIFIES, in the order the request named them.
     # The per-field branches below record into it; the single assembly point after the
