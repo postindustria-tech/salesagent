@@ -199,10 +199,13 @@ def webhook_capture():
 
 
 def _post_approval_action(admin_session, ids: dict, data: dict):
-    """Drive the real admin approve/reject route and assert the 302 redirect."""
+    """Drive the real admin approve/reject route and assert the 302 redirect.
+
+    The form names the step it decides on, as the media buy page's does.
+    """
     resp = admin_session.post(
         f"/tenant/{ids['tenant_id']}/media-buy/{ids['media_buy_id']}/approve",
-        data=data,
+        data={"step_id": ids["step_id"], **data},
     )
     assert resp.status_code == 302, f"expected redirect, got {resp.status_code}"
 

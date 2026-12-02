@@ -381,7 +381,7 @@ class ContextManager(DatabaseManager):
         finally:
             session.close()
 
-    def audit_workflow_step_failure(self, step_id: str, exc: Exception) -> None:
+    def audit_workflow_step_failure(self, step_id: str, exc: BaseException) -> None:
         """Mark a workflow step failed with the spec two-layer envelope as ``response_data``.
 
         The webhook delivery path at ``_send_push_notifications`` emits
@@ -397,7 +397,12 @@ class ContextManager(DatabaseManager):
 
         Wraps the ``update_workflow_step`` call in ``try/except`` so a DB
         hiccup during audit doesn't replace the original exception that the
-        caller is about to re-raise.
+        caller is about to re-raise. The step then keeps the status it had, and
+        the error-level record that names it is the only trace of that.
+
+        *exc* may be an interrupt (a ``BaseException`` that is not an
+        ``Exception``): a caller that must not leave its step open records
+        the failure before it lets the interrupt go on.
         """
 
         try:

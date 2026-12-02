@@ -11,6 +11,7 @@ from sqlalchemy import select
 from src.admin.utils import (
     approve_media_buy_through_writer,
     approve_media_buy_update_through_writer,
+    reject_workflow_step_once,
     require_auth,
     require_tenant_access,
 )
@@ -318,41 +319,40 @@ def _media_buy_webhook_task(
 @operations_bp.route("/media-buy/<media_buy_id>/approve", methods=["POST"])
 @require_tenant_access()
 def approve_media_buy(tenant_id, media_buy_id, **kwargs):
-    """Approve a media buy by approving its workflow step."""
-    from datetime import UTC, datetime
+    """Approve or reject the workflow step the media buy page showed.
 
+    The form names the step in ``step_id``. The decision is taken on exactly that step,
+    in this tenant and on this media buy, and only while it awaits a decision. A form
+    without ``step_id`` (a page loaded before the form carried it) is refused: the
+    route does not guess which step the seller saw.
+    """
     from flask import flash, redirect, request, url_for
 
     from src.core.database.database_session import get_db_session
-    from src.core.database.models import Context as DBContext
-    from src.core.database.models import ObjectWorkflowMapping, WorkflowStep
     from src.core.database.repositories.workflow import WorkflowRepository
+
+    def back_to_media_buy(message: str, category: str):
+        flash(message, category)
+        return redirect(url_for("operations.media_buy_detail", tenant_id=tenant_id, media_buy_id=media_buy_id))
 
     try:
         action = request.form.get("action")  # "approve" or "reject"
         reason = request.form.get("reason", "")
+        step_id = request.form.get("step_id")
+
+        if not step_id:
+            return back_to_media_buy("This page is out of date. Reload it and decide again.", "warning")
 
         with get_db_session() as db_session:
-            # Find the pending approval workflow step for this media buy (tenant-scoped via Context join)
-            stmt = (
-                select(WorkflowStep)
-                .join(ObjectWorkflowMapping, WorkflowStep.step_id == ObjectWorkflowMapping.step_id)
-                .join(DBContext)
-                .filter(
-                    DBContext.tenant_id == tenant_id,
-                    ObjectWorkflowMapping.object_type == "media_buy",
-                    ObjectWorkflowMapping.object_id == media_buy_id,
-                    WorkflowStep.status.in_(["requires_approval", "pending_approval"]),
-                )
-                # Oldest first, so the choice among several waiting steps is the same every
-                # time: the buy's own approval comes before an update submitted after it.
-                .order_by(WorkflowStep.created_at.asc(), WorkflowStep.step_id.asc())
-            )
-            step = db_session.scalars(stmt).first()
-
-            if not step:
-                flash("No pending approval found for this media buy", "warning")
-                return redirect(url_for("operations.media_buy_detail", tenant_id=tenant_id, media_buy_id=media_buy_id))
+            workflow_repo = WorkflowRepository(db_session, tenant_id)
+            # Exactly the step the page showed, never "the oldest that waits now": after a
+            # double submit or on a stale page that is a different step.
+            step = workflow_repo.get_step_by_id(step_id)
+            if step is None or not any(
+                mapping.object_type == "media_buy" and mapping.object_id == media_buy_id
+                for mapping in workflow_repo.get_mappings_for_step(step_id)
+            ):
+                return back_to_media_buy("No pending approval found for this media buy", "warning")
 
             # Extract step data to dict to avoid detached instance errors after commit/nested sessions.
             # JSONType columns are typed as dict|str|None; narrow before .get().
@@ -387,23 +387,19 @@ def approve_media_buy(tenant_id, media_buy_id, **kwargs):
                 # The step decides what its approval applies, before the buy's status is read:
                 # an update's step applies the update, also on a buy that awaits its own approval.
                 if step_data["tool_name"] == "update_media_buy":
-                    approve_media_buy_update_through_writer(step_data["step_id"], tenant_id, approved_by=user_email)
+                    approve_media_buy_update_through_writer(step_id, tenant_id, approved_by=user_email)
                     return redirect(
                         url_for("operations.media_buy_detail", tenant_id=tenant_id, media_buy_id=media_buy_id)
                     )
 
                 # An approval is used once: of two concurrent requests, one claims the step.
-                if not WorkflowRepository(db_session, tenant_id).claim_for_approval(step.step_id):
-                    flash("No pending approval found for this media buy", "warning")
-                    return redirect(
-                        url_for("operations.media_buy_detail", tenant_id=tenant_id, media_buy_id=media_buy_id)
-                    )
+                # A step that does not await approval any more is refused here too.
+                if not workflow_repo.claim_for_decision(step_id, "approved"):
+                    return back_to_media_buy("No pending approval found for this media buy", "warning")
 
                 # Atomic tenant-scoped append (salesagent-pgqs): the old
                 # whole-list write-back erased concurrent comments.
-                WorkflowRepository(db_session, tenant_id).append_comment(
-                    step.step_id, user=user_email, text="Approved via media buy detail page"
-                )
+                workflow_repo.append_comment(step_id, user=user_email, text="Approved via media buy detail page")
 
                 # Commit the step BEFORE calling the writer. The callee opens nested
                 # sessions, and get_db_session()'s exit closes the shared thread-scoped
@@ -474,14 +470,17 @@ def approve_media_buy(tenant_id, media_buy_id, **kwargs):
                     flash("Media buy approved successfully", "success")
 
             elif action == "reject":
-                step.status = "rejected"
-                step.error_message = reason or "Rejected by administrator"
-                step.updated_at = datetime.now(UTC)
+                # A rejection is taken once, like an approval, and never over one.
+                if not reject_workflow_step_once(
+                    workflow_repo, step_id, rejected_by=user_email, reason=reason or "Rejected by administrator"
+                ):
+                    return back_to_media_buy("No pending approval found for this media buy", "warning")
 
-                # Atomic tenant-scoped append (salesagent-pgqs), as in approve.
-                WorkflowRepository(db_session, tenant_id).append_comment(
-                    step.step_id, user=user_email, text=f"Rejected: {reason or 'No reason provided'}"
-                )
+                # The step decides what its rejection applies, as it does for an approval:
+                # declining an update declines that update, not the buy it was asked for.
+                if step_data["tool_name"] == "update_media_buy":
+                    db_session.commit()
+                    return back_to_media_buy("Media buy update rejected", "info")
 
                 if media_buy and media_buy.status == "pending_approval":
                     # approve_repo is constructed before the action split, so it is the

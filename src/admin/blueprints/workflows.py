@@ -9,6 +9,7 @@ from sqlalchemy import select
 from src.admin.utils import (
     approve_media_buy_through_writer,
     approve_media_buy_update_through_writer,
+    reject_workflow_step_once,
     require_tenant_access,
 )
 from src.admin.utils.audit_decorator import log_admin_action
@@ -185,7 +186,7 @@ def approve_workflow_step(tenant_id, workflow_id, step_id):
 
             # An approval is used once: a step that ended, or that another request already
             # approved, is not moved back to ``approved``.
-            if not workflow_repo.claim_for_approval(step_id):
+            if not workflow_repo.claim_for_decision(step_id, "approved"):
                 return jsonify({"success": False, "error": "Workflow step is not awaiting approval"}), 409
 
             db.commit()
@@ -256,14 +257,13 @@ def reject_workflow_step(tenant_id, workflow_id, step_id):
             user_info = session.get("user", {})
             user_email = user_info.get("email", "system") if isinstance(user_info, dict) else str(user_info)
 
-            step = workflow_repo.update_status(
-                step_id,
-                status="rejected",
-                error_message=reason,
-            )
-
-            if not step:
+            if not workflow_repo.get_step_by_id(step_id):
                 return jsonify({"error": "Workflow step not found"}), 404
+
+            # A decision is taken once: a step that ended, or whose approval is being
+            # applied, is not moved to ``rejected``.
+            if not reject_workflow_step_once(workflow_repo, step_id, rejected_by=user_email, reason=reason):
+                return jsonify({"success": False, "error": "Workflow step is not awaiting approval"}), 409
 
             db.commit()
 
