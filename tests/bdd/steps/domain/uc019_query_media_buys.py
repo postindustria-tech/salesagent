@@ -27,6 +27,7 @@ from tests.bdd.steps._outcome_helpers import (
 )
 from tests.bdd.steps.generic._create_request import build_create_request_kwargs
 from tests.bdd.steps.generic._dispatch import dispatch_request
+from tests.bdd.steps.generic._relative_day import day_offset
 from tests.bdd.steps.generic._table import bracket_list
 from tests.bdd.steps.generic.then_error import _wire_code, _wire_error_object, _wire_suggestion
 from tests.bdd.steps.generic.then_media_buy_readback import (
@@ -191,39 +192,6 @@ def given_principal_owns_media_buy_with_dates(ctx: dict, principal_id: str, mb_i
     _register_media_buy(ctx, mb_id, mb)
 
 
-_DAY_OFFSETS = {"today": 0}
-
-
-def _day_offset(phrase: str) -> int:
-    """Parse a flight-window edge stated RELATIVE to the day the test runs.
-
-    Accepts ``today``, ``in N days`` and ``N days ago`` (``day`` singular too).
-    Returns the signed number of days from today.
-
-    Relative, because the alternative does not survive the transport it matters on.
-    Stating an absolute date obliges the scenario to pin the clock, and the only
-    lever available for that is ``unittest.mock.patch`` on a production module --
-    which reaches production ONLY while production shares this process. Over
-    e2e_rest it does not: the server runs in its own container against the real
-    clock, so the patch is inert and the seeded window is judged against whatever
-    day the suite happens to run. The named boundary is then never exercised, and
-    the row passes or fails on the calendar. Expressing the edge as an offset needs
-    no clock control at all, so ONE scenario grades the same boundary identically on
-    a2a, mcp, rest and e2e_rest -- which is what BDD rule 1 (transport-independent by
-    construction, tests/CLAUDE.md) asks for.
-    """
-    text = phrase.strip()
-    if text in _DAY_OFFSETS:
-        return _DAY_OFFSETS[text]
-    ago = re.fullmatch(r"(\d+)\s+days?\s+ago", text)
-    if ago:
-        return -int(ago.group(1))
-    ahead = re.fullmatch(r"in\s+(\d+)\s+days?", text)
-    if ahead:
-        return int(ahead.group(1))
-    raise ValueError(f"unrecognized relative day {phrase!r}; expected 'today', 'in N days' or 'N days ago'")
-
-
 def _seed_relative_media_buy(
     ctx: dict, principal_id: str, mb_id: str, start_offset: str, end_offset: str, **timestamp_offsets: str
 ) -> None:
@@ -232,7 +200,7 @@ def _seed_relative_media_buy(
     today = now.date()
     offsets = {"start_date": start_offset, "end_date": end_offset, **timestamp_offsets}
     columns = {
-        field: (today if field in {"start_date", "end_date"} else now) + timedelta(days=_day_offset(offset))
+        field: (today if field in {"start_date", "end_date"} else now) + timedelta(days=day_offset(offset))
         for field, offset in offsets.items()
     }
     _seed_simple_media_buy(ctx, principal_id, mb_id, **columns)

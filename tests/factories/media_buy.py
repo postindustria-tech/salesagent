@@ -8,13 +8,13 @@ Also holds the Pydantic factory for the ``get_media_buys`` RESPONSE item
 from __future__ import annotations
 
 from collections.abc import Iterable
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 import factory
 from adcp.types import MediaBuyStatus
-from factory import LazyAttribute, Sequence, SubFactory
+from factory import LazyAttribute, LazyFunction, Sequence, SubFactory
 
 from src.core.database.models import MediaBuy, MediaPackage, PricingOption, is_media_buy_seller_confirmed
 from src.core.helpers.pricing_helpers import pricing_info_for
@@ -30,6 +30,24 @@ from tests.factories.request import PackageRequestFactory
 #: ``ProductFactory(product_id="prod_001")`` so format validation resolves the product
 #: instead of silently skipping.
 FIXTURE_PRODUCT_ID = "prod_001"
+
+
+def days_from_today(days: int) -> date:
+    """The calendar day *days* after today (UTC). A negative number is a day in the past.
+
+    The one definition of "today" for test flights. The seller derives a serving buy's
+    status from today's date, so a flight written as literal dates changes its meaning when
+    the calendar passes it. A flight placed with this helper keeps its meaning.
+    """
+    return datetime.now(UTC).date() + timedelta(days=days)
+
+
+def in_flight_end_date() -> date:
+    """A flight end that keeps a buy which has started in flight today.
+
+    Use it with a start date in the past, such as the factory default.
+    """
+    return days_from_today(365)
 
 
 def request_package(index: int = 0, **overrides: Any) -> dict[str, Any]:
@@ -205,7 +223,7 @@ class MediaBuyFactory(factory.alchemy.SQLAlchemyModelFactory):
     budget = Decimal("10000.00")
     currency = "USD"
     start_date = date(2025, 1, 1)
-    end_date = date(2027, 12, 31)
+    end_date = LazyFunction(in_flight_end_date)
     status = "pending_approval"
     # This factory persists STRAIGHT to the session (sqlalchemy_session_persistence
     # = "commit"), bypassing MediaBuyRepository — so it must reproduce the writer's

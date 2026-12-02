@@ -204,7 +204,7 @@ def resolve_canonical_status(buy: Any, reference_date: date) -> str:
     Args:
         buy: A media buy exposing ``status``, ``start_date``/``end_date``,
             optional ``start_time``/``end_time``, and ``is_paused``.
-        reference_date: The date the status is evaluated against (today).
+        reference_date: The date the status is evaluated against (today in production).
 
     Returns:
         One of ``CANONICAL_STATUSES``.

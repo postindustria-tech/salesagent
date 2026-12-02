@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import UTC, date, datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
 import httpx
@@ -32,6 +32,7 @@ from tests.bdd.steps._outcome_helpers import (
     wire_lookup,
 )
 from tests.bdd.steps.generic._dispatch import dispatch_request
+from tests.bdd.steps.generic._relative_day import relative_day
 from tests.bdd.steps.generic._table import rows as table_rows
 from tests.bdd.steps.generic.then_error import _get_error_message
 from tests.bdd.steps.generic.then_payload import register_boundary_handler
@@ -243,30 +244,20 @@ def given_media_buy_with_status(ctx: dict, mb_id: str, owner: str, status: str) 
     _ensure_media_buy_in_db(ctx, mb_id, owner, status)
 
 
-_RELATIVE_DAY = r"\d+ days (?:ago|from now)"
-
-
-def _relative_day(phrase: str) -> date:
-    """The calendar day a "<n> days ago" / "<n> days from now" phrase names, counted from today (UTC)."""
-    offset = timedelta(days=int(phrase.split()[0]))
-    today = datetime.now(UTC).date()
-    return today - offset if phrase.endswith("ago") else today + offset
-
-
 @given(
-    parsers.re(
-        r'a serving media buy "(?P<mb_id>[^"]+)" of "(?P<owner>[^"]+)" whose flight runs '
-        rf"from (?P<first_day>{_RELATIVE_DAY}) to (?P<last_day>{_RELATIVE_DAY})"
+    parsers.parse(
+        'a serving media buy "{mb_id}" of "{owner}" whose flight window starts {start_offset} and ends {end_offset}'
     )
 )
-def given_serving_media_buy_with_flight(ctx: dict, mb_id: str, owner: str, first_day: str, last_day: str) -> None:
+def given_serving_media_buy_with_flight(ctx: dict, mb_id: str, owner: str, start_offset: str, end_offset: str) -> None:
     """A buy stored in the serving state ("active") whose flight is placed relative to today.
 
     The stored status is the same in every phase; only the flight differs. That is the buy
     whose reported status the seller derives from the calendar, so the scenario can place
-    today before, inside or after the flight without naming a date that goes stale.
+    today before, inside or after the flight without naming a date that goes stale. The
+    edges use the shared relative-day grammar (``today``, ``in N days``, ``N days ago``).
     """
-    flight = (_relative_day(first_day), _relative_day(last_day))
+    flight = (relative_day(start_offset), relative_day(end_offset))
     ctx.setdefault("media_buys", {})[mb_id] = {"media_buy_id": mb_id, "owner": owner, "flight": flight}
     _ensure_media_buy_in_db(
         ctx, mb_id, owner, "active", start_date=flight[0].isoformat(), end_date=flight[1].isoformat()
@@ -1447,6 +1438,12 @@ def when_request_status_filter_for_whole_flight(ctx: dict, status: str, mb_id: s
     dispatch_request(ctx, status_filter=[status], **_flight_period(ctx, mb_id, "its whole flight"))
 
 
+@when(parsers.parse('the Buyer Agent requests the delivery of its buys for the whole flight of "{mb_id}"'))
+def when_request_default_filter_for_whole_flight(ctx: dict, mb_id: str) -> None:
+    """Request with no ids and no status_filter for the whole flight of the buy the Given placed."""
+    dispatch_request(ctx, **_flight_period(ctx, mb_id, "its whole flight"))
+
+
 @when(parsers.parse('the Buyer Agent requests delivery metrics with start_date "{start}" and no end_date'))
 def when_request_start_only(ctx: dict, start: str) -> None:
     """Request with start_date only."""
@@ -2011,6 +2008,13 @@ def then_has_reporting_period(ctx: dict) -> None:
     assert period is not None, "Response missing reporting_period"
     assert period.start is not None, "Reporting period start is None"
     assert period.end is not None, "Reporting period end is None"
+
+
+@then(parsers.parse('the response should include the delivery of "{mb_id}"'))
+def then_response_includes_delivery_of(ctx: dict, mb_id: str) -> None:
+    """The ``media_buy_deliveries`` array on the wire has an entry for *mb_id*."""
+    returned_ids = [entry.get("media_buy_id") for entry in wire_field(ctx, "media_buy_deliveries")]
+    assert mb_id in returned_ids, f"Expected the delivery of {mb_id!r}, got deliveries for {returned_ids}"
 
 
 @then(parsers.parse('the response should include the media buy status "{status}"'))

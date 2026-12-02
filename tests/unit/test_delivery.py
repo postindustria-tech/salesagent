@@ -47,6 +47,7 @@ from src.core.tools.media_buy_delivery import _get_media_buy_delivery_impl
 from src.services.webhook_delivery_service import CircuitBreaker, CircuitState, WebhookDeliveryService
 from tests.factories.media_buy import (
     default_request_packages,
+    in_flight_end_date,
     request_package,
 )
 from tests.factories.principal import PrincipalFactory
@@ -250,8 +251,7 @@ class TestDeliveryPollingSingleBuy:
             media_buy_id="mb_single",
             budget=10000.0,
             start_date=date(2025, 1, 1),
-            # In flight today: the reported status is the buy's current one.
-            end_date=date(2099, 12, 31),
+            end_date=in_flight_end_date(),
             raw_request={"packages": [request_package(package_id="pkg_a", product_id="prod_1")]},
         )
 
@@ -1670,7 +1670,7 @@ class TestCircuitBreakerDoesNotMaskTerminalStatus:
             media_buy_id="mb_live",
             status="active",
             start_date=date(2025, 1, 1),
-            end_date=date(2027, 12, 31),
+            end_date=in_flight_end_date(),
         )
         mock_adapter = MagicMock()
         mock_adapter.get_media_buy_delivery.return_value = _make_adapter_response(media_buy_id="mb_live")
@@ -1697,7 +1697,7 @@ class TestCircuitBreakerDoesNotMaskTerminalStatus:
             media_buy_id="mb_pending",
             status="pending_creatives",
             start_date=date(2025, 1, 1),
-            end_date=date(2027, 12, 31),
+            end_date=in_flight_end_date(),
         )
         mock_adapter = MagicMock()
         mock_adapter.get_media_buy_delivery.return_value = _make_adapter_response(media_buy_id="mb_pending")
@@ -1772,7 +1772,7 @@ class TestNotificationTypeTerminality:
             media_buy_id="mb_live",
             status="active",
             start_date=date(2025, 1, 1),
-            end_date=date(2027, 12, 31),
+            end_date=in_flight_end_date(),
         )
         mock_adapter = MagicMock()
         mock_adapter.get_media_buy_delivery.side_effect = [
