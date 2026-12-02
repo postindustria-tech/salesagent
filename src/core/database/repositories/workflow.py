@@ -213,8 +213,10 @@ class StepOrder:
 _NEWEST_FIRST = StepOrder()
 
 #: The statuses a step ends in. Every other stored status is an open step, and that
-#: includes ``approved``: the admin's approve routes write it BEFORE the approval writer
-#: runs, so the writer finds the step in that status and must still be able to close it.
+#: includes ``approved``: the approval is claimed (``claim_for_decision``) BEFORE the
+#: approved operation runs, by the admin's approve route for a create step and by the
+#: update writer for an ``update_media_buy`` step. So the writer that ends the step finds
+#: it in that status and must still be able to close it.
 _ENDED_STEP_STATUSES = ("completed", "failed", "rejected")
 
 #: The statuses a step waits for the seller's approval in. The tools write
@@ -606,16 +608,29 @@ class WorkflowRepository:
             error_message=error_message,
         )
 
-    def claim_for_approval(self, step_id: str) -> bool:
-        """Move a step that awaits the seller's approval to ``approved``, once.
+    def claim_for_decision(
+        self,
+        step_id: str,
+        decision: Literal["approved", "rejected"],
+        *,
+        error_message: str | None = None,
+    ) -> bool:
+        """Move a step that awaits the seller's approval to *decision*, once.
 
-        One conditional UPDATE within the tenant, so an approval is used once: of two
-        concurrent approvals the second waits on the row, then matches nothing. Returns
-        False, and writes nothing, when the step is missing, belongs to another tenant, or
-        does not await approval (``_AWAITING_APPROVAL_STATUSES``); a step that ended or was
-        already approved is never moved back to ``approved``.
+        The one transition for both of the seller's decisions. It is one conditional
+        UPDATE within the tenant, so a step is decided once: of two concurrent decisions
+        the second waits on the row, then matches nothing. Returns False, and writes
+        nothing, when the step is missing, belongs to another tenant, or does not await
+        approval (``_AWAITING_APPROVAL_STATUSES``). So a step that ended or was already
+        approved is never moved back to ``approved``, and a rejection never overwrites an
+        approval that is being applied or was applied.
+
+        *error_message* is stored with the decision: the seller's reason for a rejection.
         Does NOT commit — the caller handles that.
         """
+        values: dict[str, Any] = {"status": decision}
+        if error_message is not None:
+            values["error_message"] = error_message
         claimed = self._session.execute(
             update(WorkflowStep)
             .where(
@@ -623,7 +638,7 @@ class WorkflowRepository:
                 WorkflowStep.status.in_(_AWAITING_APPROVAL_STATUSES),
                 WorkflowStep.context_id.in_(select(DBContext.context_id).where(DBContext.tenant_id == self._tenant_id)),
             )
-            .values(status="approved")
+            .values(**values)
         )
         return type_cast("CursorResult[Any]", claimed).rowcount == 1
 

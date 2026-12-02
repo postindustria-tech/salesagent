@@ -74,7 +74,7 @@ class TestOnePostAdapterWriter:
         with patch(ADAPTER_BOUNDARY, side_effect=adapter_success):
             response = client.post(
                 f"/tenant/{seeded.tenant_id}/media-buy/{seeded.media_buy_id}/approve",
-                data={"action": "approve"},
+                data={"action": "approve", "step_id": seeded.step_id},
             )
         assert response.status_code in (200, 302), response.data
 
@@ -107,7 +107,7 @@ class TestOnePostAdapterWriter:
         with patch(ADAPTER_BOUNDARY, side_effect=adapter_failure):
             response = client.post(
                 f"/tenant/{seeded.tenant_id}/media-buy/{seeded.media_buy_id}/approve",
-                data={"action": "approve"},
+                data={"action": "approve", "step_id": seeded.step_id},
             )
         assert response.status_code in (200, 302), response.data
 
@@ -198,7 +198,7 @@ class TestApprovalRoutesRefuseForeignTenants:
         with patch(ADAPTER_BOUNDARY, side_effect=adapter_success):
             client.post(
                 f"/tenant/{seeded.tenant_id}/media-buy/{seeded.media_buy_id}/approve",
-                data={"action": "approve"},
+                data={"action": "approve", "step_id": seeded.step_id},
             )
 
         after = read_media_buy_state(seeded.tenant_id, seeded.media_buy_id, session=factory_session)
@@ -215,7 +215,7 @@ class TestApprovalRoutesRefuseForeignTenants:
         with patch(ADAPTER_BOUNDARY, side_effect=adapter_success):
             client.post(
                 f"/tenant/{seeded.tenant_id}/media-buy/{seeded.media_buy_id}/approve",
-                data={"action": "approve"},
+                data={"action": "approve", "step_id": seeded.step_id},
             )
         allowed = read_media_buy_state(seeded.tenant_id, seeded.media_buy_id, session=factory_session)
         assert allowed.status != before.status, (

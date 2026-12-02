@@ -256,8 +256,13 @@ class TestFailWorkflowStepForExceptionAuditFailureNonFatal:
         cm.audit_workflow_step_failure("step_abc", original)
 
         # Audit failure must be logged so SREs can correlate, but the caller
-        # never knows it happened — original exception will be re-raised.
-        assert any("Failed to audit workflow_step" in record.message for record in caplog.records)
+        # never knows it happened — original exception will be re-raised. The step
+        # keeps its status, so the record is at error level and names the step.
+        assert [
+            (record.levelname, "step_abc" in record.getMessage())
+            for record in caplog.records
+            if "Failed to audit workflow_step" in record.getMessage()
+        ] == [("ERROR", True)]
 
     def test_caller_can_safely_re_raise_after_audit_failure(self):
         """End-to-end: simulate the caller's ``raise`` pattern and verify

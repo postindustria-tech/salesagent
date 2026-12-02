@@ -20,6 +20,7 @@ from src.core.logging_config import log_safe
 T = TypeVar("T")
 
 if TYPE_CHECKING:
+    from src.core.database.repositories.workflow import WorkflowRepository
     from src.core.exceptions import AdCPSalesAgentError
     from src.core.tools.media_buy_create import ApprovalResult
 
@@ -640,6 +641,10 @@ def approve_media_buy_update_through_writer(
 
     Returns the refusal, or ``None`` when the update was applied. A JSON route answers a
     refusal with its ``message`` and its own ``status_code``.
+
+    The writer's result is not read here. It has no error shape to miss: an update that
+    is not applied raises, and the writer runs the update with the approval given, so the
+    only other shape (a submitted task) cannot come back from it.
     """
     from flask import flash
 
@@ -648,11 +653,31 @@ def approve_media_buy_update_through_writer(
 
     try:
         execute_approved_media_buy_update(step_id, tenant_id, approved_by=approved_by)
-    except AdCPSalesAgentError as refusal:
+    except AdCPSalesAgentError as exception:
         logger.error(
-            "[APPROVAL] update_media_buy step %s was not applied: %s", log_safe(step_id), log_safe(refusal.error_code)
+            "[APPROVAL] update_media_buy step %s was not applied: %s", log_safe(step_id), log_safe(exception.error_code)
         )
-        flash(f"Media buy update not applied: {refusal.message}", "error")
-        return refusal
+        flash(f"Media buy update not applied: {exception.message}", "error")
+        return exception
     flash("Media buy update approved and applied successfully", "success")
     return None
+
+
+def reject_workflow_step_once(
+    workflow_repository: WorkflowRepository, step_id: str, *, rejected_by: str, reason: str
+) -> bool:
+    """Reject a step that awaits the seller's approval, and record who rejected it and why.
+
+    The one rejection for every admin route, as the two functions above are the one
+    approval. The rejection is a claim, like the approval: it is taken once, and only
+    while the step awaits a decision. Returns False, and writes nothing, when the step
+    does not await one, so a rejection never overwrites an approval that is being applied
+    or was applied. The route answers that as a refusal.
+
+    Rejects the step only. A route that also declines the object the step is linked to
+    does that itself. Does NOT commit: the route owns the transaction.
+    """
+    if not workflow_repository.claim_for_decision(step_id, "rejected", error_message=reason):
+        return False
+    workflow_repository.append_comment(step_id, user=rejected_by, text=f"Rejected: {reason}")
+    return True
