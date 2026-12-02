@@ -200,8 +200,11 @@ def get_media_buy_delivery(
 
     reporting_period = MediaBuyReportingPeriod(start=start_dt, end=end_dt)
 
-    # Determine reference date for status calculations use end_date, it either will be today or the user provided end_date.
-    reference_date = end_dt.date()
+    # A report carries the buy's CURRENT status ("Current media buy status",
+    # get-media-buy-delivery-response.json), so status is refined against today and
+    # never against the requested period: end_date only bounds the figures, and a buyer
+    # asking for a whole flight sends the day after its last day (end_date is exclusive).
+    reference_date = datetime.now(UTC).date()
 
     # Determine which media buys to fetch from database
     # UoW scope encompasses all code that accesses MediaBuy ORM objects to prevent
@@ -287,7 +290,7 @@ def get_media_buy_delivery(
                 # status_filter path and get_media_buys. A canceled, rejected,
                 # or draft buy inside its flight window must not report "active"
                 # just because the dates line up.
-                status = resolve_canonical_status(buy, end_dt.date())
+                status = resolve_canonical_status(buy, reference_date)
 
                 # Override status when circuit breaker is open (reporting
                 # degraded). "reporting_delayed" means "delivery data temporarily

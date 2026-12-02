@@ -817,7 +817,8 @@ class TestPackageLevelBreakdowns:
                 media_buy_id="mb_active",
                 status="active",
                 start_date=date(2025, 1, 1),
-                end_date=date(2025, 12, 31),
+                # In flight today: the reported status is the buy's current one.
+                end_date=date(2099, 12, 31),
                 raw_request={
                     "packages": [
                         request_package(package_id="pkg_X", product_id="prod_X"),
@@ -905,7 +906,7 @@ class TestPackageDeliveryStatus:
     """Media buy status computation based on package delivery states.
 
     The production code computes media-buy-level status (pending_start/active/completed)
-    based on date comparison against the request end_date (reference_date).
+    based on date comparison against today, whatever period the request names.
 
     Covers: UC-004-MAIN-10
     """
@@ -1004,7 +1005,8 @@ class TestPackageDeliveryStatus:
                 media_buy_id="mb_active",
                 status="active",
                 start_date=date(2025, 1, 1),
-                end_date=date(2025, 12, 31),
+                # In flight today: the reported status is the buy's current one.
+                end_date=date(2099, 12, 31),
             )
             env.set_adapter_response("mb_active", impressions=1000, spend=50.0)
 
@@ -1077,7 +1079,8 @@ class TestPackageDeliveryStatus:
                 media_buy_id="mb_active",
                 status="active",
                 start_date=date(2025, 1, 1),
-                end_date=date(2025, 12, 31),
+                # In flight today: the reported status is the buy's current one.
+                end_date=date(2099, 12, 31),
             )
             MediaBuyFactory(
                 tenant=tenant,
@@ -1147,7 +1150,8 @@ class TestLegacyPersistedStatusNotStranded:
                 media_buy_id="mb_legacy",
                 status=legacy_status,
                 start_date=date(2025, 1, 1),
-                end_date=date(2025, 12, 31),
+                # In flight today: the reported status is the buy's current one.
+                end_date=date(2099, 12, 31),
             )
             env.set_adapter_response("mb_legacy", impressions=1000, spend=50.0)
 
