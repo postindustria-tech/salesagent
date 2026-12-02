@@ -250,7 +250,8 @@ class TestDeliveryPollingSingleBuy:
             media_buy_id="mb_single",
             budget=10000.0,
             start_date=date(2025, 1, 1),
-            end_date=date(2025, 12, 31),
+            # In flight today: the reported status is the buy's current one.
+            end_date=date(2099, 12, 31),
             raw_request={"packages": [request_package(package_id="pkg_a", product_id="prod_1")]},
         )
 

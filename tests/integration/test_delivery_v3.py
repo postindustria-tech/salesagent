@@ -233,7 +233,8 @@ class TestDeliverySingleBuyIntegration:
                 session,
                 media_buy_id="mb_int_single",
                 start_date=date(2025, 1, 1),
-                end_date=date(2025, 12, 31),
+                # In flight today: the reported status is the buy's current one.
+                end_date=date(2099, 12, 31),
                 raw_request={
                     "packages": [request_package(package_id="pkg_a", product_id="prod_display")],
                 },
@@ -360,7 +361,7 @@ class TestDeliveryStatusFilterIntegration:
                 start_date=date(2025, 1, 1),
                 end_date=date(2025, 12, 31),
             )
-            # completed: end before reference_date
+            # completed: end before today
             _create_media_buy(
                 session,
                 media_buy_id="mb_completed",
@@ -410,19 +411,20 @@ class TestDeliveryStatusFilterIntegration:
 
         Covers: UC-004-ALT-STATUS-FILTERED-DELIVERY-05
         Spec: UNSPECIFIED. With real DB, verifies that without status_filter,
-        only buys whose dates span the reference date are returned.
+        only buys whose flight contains today are returned.
         """
         with get_db_session() as session:
             _setup_base_state(session)
 
-            # active: reference_date between start/end
+            # active: today between start/end
             _create_media_buy(
                 session,
                 media_buy_id="mb_active_only",
                 start_date=date(2025, 1, 1),
-                end_date=date(2025, 12, 31),
+                # In flight today: the reported status is the buy's current one.
+                end_date=date(2099, 12, 31),
             )
-            # completed: end before reference_date
+            # completed: end before today
             _create_media_buy(
                 session,
                 media_buy_id="mb_done",
@@ -439,7 +441,7 @@ class TestDeliveryStatusFilterIntegration:
             packages=[{"package_id": "pkg_mb_active_only", "impressions": 100, "spend": 10.0}],
         )
 
-        # No status_filter + end_date=2025-06-15 (reference_date)
+        # No status_filter: the default is the buys that are active today
         req = GetMediaBuyDeliveryRequest(
             start_date="2025-01-01",
             end_date="2025-06-15",
