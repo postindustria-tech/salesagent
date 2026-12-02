@@ -184,6 +184,9 @@ def get_media_buy_delivery(
     principal_id = identity.principal.principal_id
     tenant = identity.tenant
     adapter = get_adapter(identity)
+    # The one reading of the clock for this request. The default period, the status
+    # reference date, the adapter's "today" and next_expected_at all derive from it.
+    now = datetime.now(UTC)
 
     # Determine reporting period
     if req.start_date and req.end_date:
@@ -195,16 +198,16 @@ def get_media_buy_delivery(
             raise AdCPValidationError(field="start_date")
     else:
         # Default to last 30 days
-        end_dt = datetime.now(UTC)
+        end_dt = now
         start_dt = end_dt - timedelta(days=30)
 
     reporting_period = MediaBuyReportingPeriod(start=start_dt, end=end_dt)
 
     # A report carries the buy's CURRENT status ("Current media buy status",
     # get-media-buy-delivery-response.json), so status is refined against today and
-    # never against the requested period: end_date only bounds the figures, and a buyer
-    # asking for a whole flight sends the day after its last day (end_date is exclusive).
-    reference_date = datetime.now(UTC).date()
+    # never against the requested period. end_date only bounds the figures: it is
+    # exclusive, so a buyer asking for a whole flight sends the day after its last day.
+    reference_date = now.date()
 
     # Determine which media buys to fetch from database
     # UoW scope encompasses all code that accesses MediaBuy ORM objects to prevent
@@ -319,7 +322,10 @@ def get_media_buy_delivery(
                     adapter_response = adapter.get_media_buy_delivery(
                         media_buy_id=media_buy_id,
                         date_range=reporting_period,
-                        today=end_dt,
+                        # The time the adapter reads delivery at: the period end, but
+                        # never later than now, because nothing has been delivered after
+                        # now. Only the mock adapter reads it, as its simulation clock.
+                        today=min(end_dt, now),
                     )
 
                     # Map adapter's by_package to package_id -> metrics
@@ -546,7 +552,7 @@ def get_media_buy_delivery(
 
         # next_expected_at: set for non-final deliveries (default 24h interval)
         if notification_type and notification_type != "final":
-            next_expected_at = datetime.now(UTC) + timedelta(hours=24)
+            next_expected_at = now + timedelta(hours=24)
         else:
             next_expected_at = None
 
