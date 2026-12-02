@@ -15,7 +15,7 @@ Each test targets exactly one obligation ID and follows the 6 hard rules:
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -26,7 +26,7 @@ from src.core.exceptions import (
 )
 from src.core.schemas import GetMediaBuyDeliveryResponse, PricingModel
 from tests.factories import PricingOptionFactory
-from tests.factories.media_buy import request_package
+from tests.factories.media_buy import days_from_today, in_flight_end_date, request_package
 
 # ---------------------------------------------------------------------------
 # UC-004-ALT-WEBHOOK-PUSH-REPORTING-03
@@ -55,7 +55,7 @@ class TestWebhookNotificationTypeScheduled:
                 tenant=tenant,
                 principal=principal,
                 start_date=date(2026, 1, 1),
-                end_date=date(2026, 12, 31),
+                end_date=in_flight_end_date(),
             )
             env.set_adapter_response(buy.media_buy_id, impressions=5000)
 
@@ -209,7 +209,7 @@ class TestWebhookSequenceNumber:
                 tenant=tenant,
                 principal=principal,
                 start_date=date(2026, 1, 1),
-                end_date=date(2026, 12, 31),
+                end_date=in_flight_end_date(),
             )
             env.set_adapter_response(buy.media_buy_id, impressions=5000)
 
@@ -817,8 +817,7 @@ class TestPackageLevelBreakdowns:
                 media_buy_id="mb_active",
                 status="active",
                 start_date=date(2025, 1, 1),
-                # In flight today: the reported status is the buy's current one.
-                end_date=date(2099, 12, 31),
+                end_date=in_flight_end_date(),
                 raw_request={
                     "packages": [
                         request_package(package_id="pkg_X", product_id="prod_X"),
@@ -929,8 +928,10 @@ class TestPackageDeliveryStatus:
                 tenant=tenant,
                 principal=principal,
                 media_buy_id="mb_future",
-                start_date=date(2025, 6, 1),
-                end_date=date(2025, 12, 31),
+                # Stored as serving, so the flight dates decide the status.
+                status="active",
+                start_date=days_from_today(10),
+                end_date=days_from_today(40),
             )
             env.set_adapter_response("mb_future", impressions=0, spend=0.0)
 
@@ -1005,8 +1006,7 @@ class TestPackageDeliveryStatus:
                 media_buy_id="mb_active",
                 status="active",
                 start_date=date(2025, 1, 1),
-                # In flight today: the reported status is the buy's current one.
-                end_date=date(2099, 12, 31),
+                end_date=in_flight_end_date(),
             )
             env.set_adapter_response("mb_active", impressions=1000, spend=50.0)
 
@@ -1070,8 +1070,10 @@ class TestPackageDeliveryStatus:
                 tenant=tenant,
                 principal=principal,
                 media_buy_id="mb_future",
-                start_date=date(2025, 9, 1),
-                end_date=date(2025, 12, 31),
+                # Stored as serving, so the flight dates decide the status.
+                status="active",
+                start_date=days_from_today(10),
+                end_date=days_from_today(40),
             )
             MediaBuyFactory(
                 tenant=tenant,
@@ -1079,8 +1081,7 @@ class TestPackageDeliveryStatus:
                 media_buy_id="mb_active",
                 status="active",
                 start_date=date(2025, 1, 1),
-                # In flight today: the reported status is the buy's current one.
-                end_date=date(2099, 12, 31),
+                end_date=in_flight_end_date(),
             )
             MediaBuyFactory(
                 tenant=tenant,
@@ -1150,8 +1151,7 @@ class TestLegacyPersistedStatusNotStranded:
                 media_buy_id="mb_legacy",
                 status=legacy_status,
                 start_date=date(2025, 1, 1),
-                # In flight today: the reported status is the buy's current one.
-                end_date=date(2099, 12, 31),
+                end_date=in_flight_end_date(),
             )
             env.set_adapter_response("mb_legacy", impressions=1000, spend=50.0)
 
@@ -1963,7 +1963,7 @@ class TestCircuitBreakerReportingDelayed:
                     principal=principal,
                     status="active",
                     start_date=date(2026, 1, 1),
-                    end_date=date(2026, 12, 31),
+                    end_date=in_flight_end_date(),
                 )
                 env.set_adapter_response(buy.media_buy_id, impressions=5000)
 
@@ -2002,7 +2002,7 @@ class TestCircuitBreakerReportingDelayed:
                     principal=principal,
                     status="active",
                     start_date=date(2026, 1, 1),
-                    end_date=date(2026, 12, 31),
+                    end_date=in_flight_end_date(),
                 )
                 env.set_adapter_response(buy.media_buy_id, impressions=5000)
 
@@ -2046,7 +2046,7 @@ class TestPartialFailureTolerance:
                 media_buy_id="mb_ok",
                 status="active",
                 start_date=date(2026, 1, 1),
-                end_date=date(2026, 12, 31),
+                end_date=in_flight_end_date(),
             )
             buy_2 = MediaBuyFactory(
                 tenant=tenant,
@@ -2054,7 +2054,7 @@ class TestPartialFailureTolerance:
                 media_buy_id="mb_fail",
                 status="active",
                 start_date=date(2026, 1, 1),
-                end_date=date(2026, 12, 31),
+                end_date=in_flight_end_date(),
             )
             env.set_adapter_response("mb_ok", impressions=5000, spend=250.0)
             env.set_adapter_response("mb_fail", impressions=3000, spend=150.0)
@@ -2123,17 +2123,17 @@ class TestStartTimeFallbackForStatus:
             tenant = TenantFactory(tenant_id="t1")
             principal = PrincipalFactory(tenant=tenant, principal_id="p1")
 
-            # start_date says 2025-01-01..2027-12-31 (active for any reasonable date)
-            # but start_time says 2028-01-01..2028-12-31 (not yet started)
+            # start_date..end_date say the buy is in flight today,
+            # but start_time..end_time say it has not started yet
             # If start_time is used, status should be "pending_start" (not yet active)
             buy = MediaBuyFactory(
                 tenant=tenant,
                 principal=principal,
                 media_buy_id="mb_time",
                 start_date=date(2025, 1, 1),
-                end_date=date(2027, 12, 31),
-                start_time=datetime(2028, 1, 1, tzinfo=UTC),
-                end_time=datetime(2028, 12, 31, tzinfo=UTC),
+                end_date=in_flight_end_date(),
+                start_time=datetime.now(UTC) + timedelta(days=30),
+                end_time=datetime.now(UTC) + timedelta(days=60),
             )
 
             env.set_adapter_response("mb_time", impressions=0, spend=0.0)
@@ -2148,3 +2148,110 @@ class TestStartTimeFallbackForStatus:
             # The media buy should be filtered out because start_time makes it "pending_start"
             returned_ids = {d.media_buy_id for d in result.media_buy_deliveries}
             assert "mb_time" not in returned_ids
+
+
+# ---------------------------------------------------------------------------
+# Simulated delivery never runs past now (mock ad server)
+# ---------------------------------------------------------------------------
+
+
+def _report_through_mock_ad_server(env, monkeypatch, buy) -> None:
+    """Report *buy* through the real MockAdServer, which holds the buy as its own create left it.
+
+    The adapter keeps a created buy in memory (``MockAdServer._media_buys``) and simulates
+    delivery from that record's budget and flight, read at the time the caller names.
+    """
+    from src.adapters.mock_ad_server import MockAdServer
+    from src.core.schemas import Principal
+
+    monkeypatch.setitem(
+        MockAdServer._media_buys,
+        buy.media_buy_id,
+        {
+            "id": buy.media_buy_id,
+            "total_budget": float(buy.budget),
+            "start_time": datetime.combine(buy.start_date, datetime.min.time(), tzinfo=UTC),
+            "end_time": datetime.combine(buy.end_date + timedelta(days=1), datetime.min.time(), tzinfo=UTC),
+            "packages": [],
+            "test_scenario": None,
+        },
+    )
+    env.mock["adapter"].return_value = MockAdServer(
+        config={},
+        principal=Principal(principal_id=buy.principal_id, name="Mock Buyer", platform_mappings={}),
+        tenant_id=buy.tenant_id,
+        order_name_template=None,
+        tenant_ai_config=None,
+    )
+
+
+@pytest.mark.requires_db
+class TestSimulatedDeliveryStopsAtNow:
+    """The mock ad server simulates delivery up to now, or to the period end when that is earlier.
+
+    ``end_date`` only bounds the reporting period (get-media-buy-delivery-request.json:
+    "Exclusive end date for the reporting period"). A period that ends in the future has
+    delivered nothing after now, so a buy that has not started has zero delivery whatever
+    period the buyer asks for.
+    """
+
+    def test_not_started_buy_asked_for_its_whole_flight_has_no_delivery(self, integration_db, monkeypatch):
+        from tests.factories import MediaBuyFactory, PrincipalFactory, TenantFactory
+        from tests.harness import DeliveryPollEnv
+
+        with DeliveryPollEnv(tenant_id="t1", principal_id="p1") as env:
+            tenant = TenantFactory(tenant_id="t1")
+            principal = PrincipalFactory(tenant=tenant, principal_id="p1")
+            buy = MediaBuyFactory(
+                tenant=tenant,
+                principal=principal,
+                status="active",
+                start_date=days_from_today(10),
+                end_date=days_from_today(20),
+            )
+            _report_through_mock_ad_server(env, monkeypatch, buy)
+
+            response = env.call_impl(
+                media_buy_ids=[buy.media_buy_id],
+                start_date=days_from_today(10).isoformat(),
+                end_date=days_from_today(21).isoformat(),
+            )
+
+            assert response.errors is None, response.errors
+            delivery = response.media_buy_deliveries[0]
+            assert delivery.status == "pending_start"
+            assert (delivery.totals.impressions, delivery.totals.spend) == (0, 0.0)
+
+    def test_past_period_of_ended_buy_is_simulated_to_the_period_end(self, integration_db, monkeypatch):
+        """The control: a period that ended before now is simulated to its own end, not to now.
+
+        The first half of an ended flight carries about half the budget (the simulation
+        varies daily pacing by 0.8 to 1.2). Simulated to now, it would carry all of it.
+        """
+        from tests.factories import MediaBuyFactory, PrincipalFactory, TenantFactory
+        from tests.harness import DeliveryPollEnv
+
+        with DeliveryPollEnv(tenant_id="t1", principal_id="p1") as env:
+            tenant = TenantFactory(tenant_id="t1")
+            principal = PrincipalFactory(tenant=tenant, principal_id="p1")
+            buy = MediaBuyFactory(
+                tenant=tenant,
+                principal=principal,
+                status="active",
+                budget=Decimal("10000.00"),
+                start_date=days_from_today(-30),
+                end_date=days_from_today(-11),
+            )
+            _report_through_mock_ad_server(env, monkeypatch, buy)
+
+            response = env.call_impl(
+                media_buy_ids=[buy.media_buy_id],
+                status_filter="completed",
+                start_date=days_from_today(-30).isoformat(),
+                end_date=days_from_today(-20).isoformat(),
+            )
+
+            assert response.errors is None, response.errors
+            delivery = response.media_buy_deliveries[0]
+            assert delivery.status == "completed"
+            assert 4000.0 <= delivery.totals.spend <= 6000.0

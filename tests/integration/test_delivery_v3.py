@@ -30,7 +30,7 @@ from src.core.schemas import (
 )
 from src.core.tools.media_buy_delivery import _get_media_buy_delivery_impl
 from tests.factories import PricingOptionFactory
-from tests.factories.media_buy import package_rows_for, request_package
+from tests.factories.media_buy import days_from_today, in_flight_end_date, package_rows_for, request_package
 from tests.factories.principal import PrincipalFactory, plaintext_token_for
 from tests.utils.database_helpers import add_product_prerequisites, create_tenant_with_timestamps
 
@@ -233,8 +233,7 @@ class TestDeliverySingleBuyIntegration:
                 session,
                 media_buy_id="mb_int_single",
                 start_date=date(2025, 1, 1),
-                # In flight today: the reported status is the buy's current one.
-                end_date=date(2099, 12, 31),
+                end_date=in_flight_end_date(),
                 raw_request={
                     "packages": [request_package(package_id="pkg_a", product_id="prod_display")],
                 },
@@ -340,33 +339,33 @@ class TestDeliveryStatusFilterIntegration:
         """UC-004-FILT-06: requesting all buys returns buys of any date-derived status.
 
         Covers: UC-004-ALT-STATUS-FILTERED-DELIVERY-06
-        Spec: UNSPECIFIED. With real DB, creates buys with different date ranges
-        so they derive ready/active/completed status, then requests all by explicit IDs
-        with status_filter including all possible statuses.
+        Spec: UNSPECIFIED. With real DB, creates buys whose flights are after, around
+        and before today, so they derive pending_start/active/completed status, then
+        requests all by explicit IDs with status_filter including those statuses.
         """
         with get_db_session() as session:
             _setup_base_state(session)
 
-            # ready: start in future relative to reference_date (2025-06-15)
+            # pending_start: the flight starts after today
             _create_media_buy(
                 session,
                 media_buy_id="mb_ready",
-                start_date=date(2025, 7, 1),
-                end_date=date(2025, 12, 31),
+                start_date=days_from_today(10),
+                end_date=days_from_today(40),
             )
-            # active: reference_date between start and end
+            # active: today is between start and end
             _create_media_buy(
                 session,
                 media_buy_id="mb_active",
-                start_date=date(2025, 1, 1),
-                end_date=date(2025, 12, 31),
+                start_date=days_from_today(-10),
+                end_date=days_from_today(10),
             )
-            # completed: end before today
+            # completed: the flight ended before today
             _create_media_buy(
                 session,
                 media_buy_id="mb_completed",
-                start_date=date(2025, 1, 1),
-                end_date=date(2025, 5, 1),
+                start_date=days_from_today(-40),
+                end_date=days_from_today(-10),
             )
             session.commit()
 
@@ -403,8 +402,9 @@ class TestDeliveryStatusFilterIntegration:
         with patch(f"{_PATCH_PREFIX}.get_adapter", return_value=mock_adapter):
             response = _get_media_buy_delivery_impl(req, identity)
 
-        returned_ids = {d.media_buy_id for d in response.media_buy_deliveries}
-        assert returned_ids == {"mb_ready", "mb_active", "mb_completed"}
+        assert response.errors is None, response.errors
+        statuses = {d.media_buy_id: d.status for d in response.media_buy_deliveries}
+        assert statuses == {"mb_ready": "pending_start", "mb_active": "active", "mb_completed": "completed"}
 
     def test_default_filter_active_only(self, integration_db):
         """UC-004-FILT-01: default filter returns only active buys.
@@ -421,8 +421,7 @@ class TestDeliveryStatusFilterIntegration:
                 session,
                 media_buy_id="mb_active_only",
                 start_date=date(2025, 1, 1),
-                # In flight today: the reported status is the buy's current one.
-                end_date=date(2099, 12, 31),
+                end_date=in_flight_end_date(),
             )
             # completed: end before today
             _create_media_buy(
@@ -458,7 +457,9 @@ class TestDeliveryStatusFilterIntegration:
         """UC-004-FILT-04: no buys match filter returns empty result.
 
         Covers: UC-004-ALT-STATUS-FILTERED-DELIVERY-04
-        Spec: UNSPECIFIED. With real DB, all buys are active but filter=completed.
+        Spec: UNSPECIFIED. With real DB, the only buy is in flight today (active) but
+        filter=completed. ``errors`` must be empty too: a buy that matched the filter and
+        then failed in per-buy processing also leaves ``media_buy_deliveries`` empty.
         """
         with get_db_session() as session:
             _setup_base_state(session)
@@ -467,7 +468,7 @@ class TestDeliveryStatusFilterIntegration:
                 session,
                 media_buy_id="mb_only_active",
                 start_date=date(2025, 1, 1),
-                end_date=date(2025, 12, 31),
+                end_date=in_flight_end_date(),
             )
             session.commit()
 
@@ -483,6 +484,7 @@ class TestDeliveryStatusFilterIntegration:
         with patch(f"{_PATCH_PREFIX}.get_adapter", return_value=MagicMock()):
             response = _get_media_buy_delivery_impl(req, identity)
 
+        assert response.errors is None, response.errors
         assert response.media_buy_deliveries == []
         assert response.aggregated_totals.media_buy_count == 0
 

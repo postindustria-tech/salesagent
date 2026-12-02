@@ -23,7 +23,7 @@ from unittest.mock import MagicMock
 
 from src.core.database.models import MediaPackage
 from src.core.schemas import AdapterGetMediaBuyDeliveryResponse, GetMediaBuyDeliveryResponse
-from tests.factories.media_buy import default_request_packages, package_rows_for
+from tests.factories.media_buy import default_request_packages, in_flight_end_date, package_rows_for
 from tests.harness._base import BaseTestEnv
 from tests.harness._mixins import DeliveryPollMixin
 from tests.harness._mock_uow import make_mock_uow, serve_package_rows
@@ -90,7 +90,7 @@ class DeliveryPollEnv(DeliveryDispatchMixin, DeliveryPollMixin, BaseTestEnv):
         self,
         media_buy_id: str = "mb_001",
         start_date: date = date(2025, 1, 1),
-        end_date: date = date(2027, 12, 31),
+        end_date: date | None = None,
         budget: float = 10000.0,
         currency: str = "USD",
         raw_request: dict[str, Any] | None = None,
@@ -102,14 +102,15 @@ class DeliveryPollEnv(DeliveryDispatchMixin, DeliveryPollMixin, BaseTestEnv):
         ``status`` is the persisted lifecycle status. It defaults to the
         generic "active" serving state, which ``_get_target_media_buys``
         refines against the flight window so date-only callers still resolve
-        to ready/active/completed.
+        to ready/active/completed. Without ``end_date`` the buy is in flight today
+        (``in_flight_end_date``).
 
         Returns the mock buy for further customization if needed.
         """
         buy = MagicMock()
         buy.media_buy_id = media_buy_id
         buy.start_date = start_date
-        buy.end_date = end_date
+        buy.end_date = end_date or in_flight_end_date()
         buy.start_time = None
         buy.end_time = None
         buy.budget = budget
