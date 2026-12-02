@@ -903,12 +903,19 @@ def execute_approved_media_buy_update(step_id: str, tenant_id: str, *, approved_
     with MediaBuyUoW(tenant_id) as uow:
         assert uow.workflows is not None
         step = uow.workflows.get_by_step_id_or_raise(step_id)
-        if step.tool_name != "update_media_buy" or not uow.workflows.claim_for_approval(step_id):
+        if step.tool_name != "update_media_buy":
             raise AdCPConflictError(details=ConflictDetails(step_id=step_id, status=step.status))
+        if not uow.workflows.claim_for_decision(step_id, "approved"):
+            # No status: the one read above is from before the claim, and for the loser of
+            # a race it is the status the step no longer has.
+            raise AdCPConflictError(details=ConflictDetails(step_id=step_id))
         uow.workflows.append_comment(step_id, user=approved_by, text="Approved")
         stored_request = step.request_data
 
     # From here the step is this tenant's and this call's: a failure ends it ``failed``.
+    # That includes an interrupt (``KeyboardInterrupt``, the ``SystemExit`` of a worker that
+    # is told to stop): nothing else would ever move the claimed step out of ``approved``.
+    # A process that is killed outright still leaves it there.
     try:
         try:
             req = UpdateMediaBuyRequest.model_validate(stored_request)
@@ -927,8 +934,8 @@ def execute_approved_media_buy_update(step_id: str, tenant_id: str, *, approved_
         # After the unit above has closed: identity_of opens its own sessions (GH #1644).
         identity = identity_of(tenant_id, principal_id, account_id)
         return _update_media_buy(req, identity, approved_step_id=step_id)
-    except Exception as exc:
-        get_context_manager().audit_workflow_step_failure(step_id, exc)
+    except BaseException as exception:
+        get_context_manager().audit_workflow_step_failure(step_id, exception)
         raise
 
 
@@ -944,7 +951,10 @@ def _update_media_buy(
     transport. ``execute_approved_media_buy_update`` calls it with the stored request of a
     step the seller approved.
 
-    Uses a single MediaBuyUoW for the entire operation — one session, one transaction.
+    The buy's own writes run in a single MediaBuyUoW and commit together when it exits.
+    The workflow step is written through the context manager, on its own session and with
+    its own commits: the step's result, and the buyer's notification that follows it, can
+    be committed and sent before the buy's writes commit.
 
     Args:
         req: The validated request.

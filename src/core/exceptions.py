@@ -1823,7 +1823,7 @@ def first_validation_error_field(validation_error: ValidationError, *, document:
     return pointer_for_pydantic_error(errors[0], document).field
 
 
-def adcp_error_for(exc: Exception, field: str | None = None, *, document: Any = None) -> AdCPSalesAgentError:
+def adcp_error_for(exc: BaseException, field: str | None = None, *, document: Any = None) -> AdCPSalesAgentError:
     """Normalize untyped exceptions to typed AdCPSalesAgentError subclasses.
 
     Single source of truth for the wrapping applied at all three transport

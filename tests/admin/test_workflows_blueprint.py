@@ -17,11 +17,24 @@ from src.core.database.database_session import get_db_session
 from src.core.database.models import Context, PersistedMediaBuyStatus, Principal, Tenant, WorkflowStep
 from src.core.database.repositories import MediaBuyRepository
 from src.core.database.repositories.workflow import WorkflowRepository
-from src.core.resolved_identity import AccountIdentity
+from src.core.exceptions import AdCPConfigurationError, AdCPTaskNotFoundError
+from src.core.resolved_identity import AccountIdentity, identity_of
 from src.core.schemas import GetTaskStatusRequest, GetTaskStatusResponse
+from src.core.tools.media_buy_update import _update_media_buy_impl, execute_approved_media_buy_update
 from src.core.tools.task_management import _get_task_status_impl
-from tests.factories import MediaBuyFactory
+from tests.factories import (
+    AdapterConfigFactory,
+    CreativeAssignmentFactory,
+    CreativeFactory,
+    MediaBuyFactory,
+    MediaPackageFactory,
+    PricingOptionFactory,
+    PrincipalFactory,
+    ProductFactory,
+    TenantFactory,
+)
 from tests.factories.principal import plaintext_token_for
+from tests.factories.request import UpdateMediaBuyRequestFactory
 from tests.harness.gam import GAM_CLIENT_PATCH
 from tests.helpers.gam_client import gam_line_item, stub_gam_client
 from tests.helpers.media_buy_approval import (
@@ -37,6 +50,7 @@ from tests.helpers.media_buy_write_seam import (
     assert_status_move_carried_bookkeeping,
     read_media_buy_state,
 )
+from tests.helpers.race_window import operator_answer
 from tests.utils.database_helpers import create_tenant_with_timestamps
 from tests.utils.tenant_setup import onboard_gam
 
@@ -252,8 +266,6 @@ class TestWorkflowApprovalMovesMediaBuy:
 
     def test_approve_waiting_on_creatives_bumps_revision(self, client, factory_session):
         """The pending_creatives branch: the buy moved, and the ad server was never contacted."""
-        from tests.factories import CreativeAssignmentFactory, CreativeFactory
-
         seeded = seed_pending_buy(starts_in_days=7)
         _auth_session(client, seeded.tenant_id)
 
@@ -420,18 +432,6 @@ def _submit_pause_for_approval(
 
     Requires the factories to be bound to a session (the ``factory_session`` fixture).
     """
-    from src.core.resolved_identity import identity_of
-    from src.core.tools.media_buy_update import _update_media_buy_impl
-    from tests.factories import (
-        AdapterConfigFactory,
-        MediaPackageFactory,
-        PricingOptionFactory,
-        PrincipalFactory,
-        ProductFactory,
-        TenantFactory,
-    )
-    from tests.factories.request import UpdateMediaBuyRequestFactory
-
     suffix = uuid.uuid4().hex[:8]
     tenant = TenantFactory(tenant_id=f"t_upd_{suffix}", ad_server="mock")
     if gam_line_item_id is None:
@@ -461,6 +461,12 @@ def _submit_pause_for_approval(
     MediaBuyFactory._meta.sqlalchemy_session.commit()
 
     identity = identity_of(tenant.tenant_id, principal.principal_id, media_buy.account_id)
+    step = _submit_pause(media_buy, identity)
+    return SeededBuy(tenant, principal, media_buy, step.context_id, step.step_id), identity
+
+
+def _submit_pause(media_buy, identity: AccountIdentity) -> WorkflowStep:
+    """The buyer's pause of *media_buy*, submitted through the tool. Returns the step that awaits approval."""
     submitted = _update_media_buy_impl(
         UpdateMediaBuyRequestFactory(
             media_buy_id=media_buy.media_buy_id,
@@ -470,10 +476,47 @@ def _submit_pause_for_approval(
         identity,
     )
     assert submitted.status == "submitted", f"the fixture's pause must await approval; it answered {submitted.status}"
-    step = WorkflowRepository(MediaBuyFactory._meta.sqlalchemy_session, tenant.tenant_id).get_step_by_id(
+    return WorkflowRepository(MediaBuyFactory._meta.sqlalchemy_session, media_buy.tenant_id).get_step_by_id(
         submitted.task_id
     )
-    return SeededBuy(tenant, principal, media_buy, step.context_id, step.step_id), identity
+
+
+def _decide(client, seeded: SeededBuy, route: str, decision: str, *, step_id: str | None = None, reason: str = ""):
+    """Post the seller's *decision* (``approve`` or ``reject``) on a step through one of the two admin routes.
+
+    ``workflow step`` is the JSON route of the workflows page. ``media buy page`` is the
+    form of the media buy detail page, which names the step it shows in a hidden field.
+    *step_id* is the step decided on; the step of *seeded* by default.
+    """
+    step_id = step_id or seeded.step_id
+    if route == "workflow step":
+        return client.post(
+            f"/tenant/{seeded.tenant_id}/workflows/{seeded.context_id}/steps/{step_id}/{decision}",
+            content_type="application/json",
+            json={"reason": reason} if reason else {},
+        )
+    return client.post(
+        f"/tenant/{seeded.tenant_id}/media-buy/{seeded.media_buy_id}/approve",
+        data={"action": decision, "step_id": step_id, "reason": reason},
+    )
+
+
+def _assert_refused(client, response, route: str) -> None:
+    """A decision that was not taken: 409 on the JSON route, a redirect with one non-success flash on the page."""
+    if route == "workflow step":
+        assert response.status_code == 409, response.data
+        assert response.get_json()["success"] is False
+        return
+    status, _, flashed = operator_answer(client, response)
+    assert status == 302, response.data
+    assert [category for category, _ in flashed if category == "success"] == [], flashed
+    assert len(flashed) == 1, flashed
+
+
+_ROUTES = pytest.mark.parametrize("route", ["workflow step", "media buy page"])
+
+#: What each route answers a decision it took: JSON on one, a redirect to the media buy page on the other.
+_DECIDED = {"workflow step": 200, "media buy page": 302}
 
 
 def _task_as_buyer(task_id: str, identity: AccountIdentity) -> GetTaskStatusResponse:
@@ -544,9 +587,7 @@ class TestWorkflowDecisionOnMediaBuyUpdate:
         seeded, buyer = _submit_pause_for_approval()
         _auth_session(client, seeded.tenant_id)
 
-        response = client.post(
-            f"/tenant/{seeded.tenant_id}/media-buy/{seeded.media_buy_id}/approve", data={"action": "approve"}
-        )
+        response = _decide(client, seeded, "media buy page", "approve")
         assert response.status_code == 302, response.data
 
         factory_session.expire_all()
@@ -627,9 +668,6 @@ class TestWorkflowDecisionOnMediaBuyUpdate:
 
     def test_the_approved_update_writer_refuses_a_step_of_another_tenant(self, client, factory_session):
         """The writer resolves the step in its tenant first: another tenant's task is not touched."""
-        from src.core.exceptions import AdCPTaskNotFoundError
-        from src.core.tools.media_buy_update import execute_approved_media_buy_update
-
         seeded, buyer = _submit_pause_for_approval()
         other, _ = _submit_pause_for_approval()
 
@@ -638,7 +676,7 @@ class TestWorkflowDecisionOnMediaBuyUpdate:
 
         assert _task_as_buyer(seeded.step_id, buyer).status == "input-required"
 
-    @pytest.mark.parametrize("route", ["workflow step", "media buy page"])
+    @_ROUTES
     def test_approving_a_pause_of_a_buy_that_awaits_its_own_approval_does_not_create_the_buy(
         self, client, factory_session, route
     ):
@@ -651,17 +689,9 @@ class TestWorkflowDecisionOnMediaBuyUpdate:
         _auth_session(client, seeded.tenant_id)
 
         with patch(ADAPTER_BOUNDARY) as adapter_boundary:
-            if route == "workflow step":
-                client.post(
-                    f"/tenant/{seeded.tenant_id}/workflows/{seeded.context_id}/steps/{seeded.step_id}/approve",
-                    content_type="application/json",
-                    json={},
-                )
-            else:
-                client.post(
-                    f"/tenant/{seeded.tenant_id}/media-buy/{seeded.media_buy_id}/approve", data={"action": "approve"}
-                )
+            response = _decide(client, seeded, route, "approve")
 
+        assert response.status_code == _DECIDED[route], response.data
         adapter_boundary.assert_not_called()
         factory_session.expire_all()
         media_buy = MediaBuyRepository(factory_session, seeded.tenant_id).get_by_id(seeded.media_buy_id)
@@ -672,8 +702,6 @@ class TestWorkflowDecisionOnMediaBuyUpdate:
 
     def test_approving_a_stored_request_that_no_longer_validates_is_a_typed_refusal(self, client, factory_session):
         """A stored request this version cannot read is the seller's defect: the admin is told so, and the task fails."""
-        from src.core.exceptions import AdCPConfigurationError
-
         seeded, buyer = _submit_pause_for_approval()
         _auth_session(client, seeded.tenant_id)
         step = WorkflowRepository(factory_session, seeded.tenant_id).get_step_by_id(seeded.step_id)
@@ -695,24 +723,202 @@ class TestWorkflowDecisionOnMediaBuyUpdate:
         # A failed task's detail is its message (task-lifecycle.mdx), here the refusal's own.
         assert (media_buy.is_paused, task.status, task.message) == (False, "failed", refusal.message)
 
-    @pytest.mark.parametrize("route", ["workflow step", "media buy page"])
+    @_ROUTES
     def test_approving_a_submitted_pause_records_who_approved_it(self, client, factory_session, route):
         """Both routes leave the approver on the step, through the one writer."""
         seeded, _ = _submit_pause_for_approval()
         login_as(client, tenant_id=seeded.tenant_id, email="approver@example.com")
 
-        if route == "workflow step":
-            client.post(
-                f"/tenant/{seeded.tenant_id}/workflows/{seeded.context_id}/steps/{seeded.step_id}/approve",
-                content_type="application/json",
-                json={},
-            )
-        else:
-            client.post(
-                f"/tenant/{seeded.tenant_id}/media-buy/{seeded.media_buy_id}/approve", data={"action": "approve"}
-            )
+        response = _decide(client, seeded, route, "approve")
 
+        assert response.status_code == _DECIDED[route], response.data
         factory_session.expire_all()
         step = WorkflowRepository(factory_session, seeded.tenant_id).get_step_by_id(seeded.step_id)
         # The first comment is the system's, from the submission.
         assert [comment["user"] for comment in step.comments] == ["system", "approver@example.com"], step.comments
+
+    # ------------------------------------------------------------------
+    # A decision is taken once, on the step it names
+    # ------------------------------------------------------------------
+
+    @_ROUTES
+    def test_rejecting_a_completed_pause_is_refused(self, client, factory_session, route):
+        """A rejection never overwrites an approval that was applied."""
+        seeded, buyer = _submit_pause_for_approval()
+        _auth_session(client, seeded.tenant_id)
+        # operator_answer also takes the approval's flash off the session, so the refusal's is read alone.
+        assert operator_answer(client, _decide(client, seeded, "workflow step", "approve"))[0] == 200
+        completed = _task_as_buyer(seeded.step_id, buyer)
+        assert completed.status == "completed"
+
+        response = _decide(client, seeded, route, "reject", reason="Changed my mind")
+
+        _assert_refused(client, response, route)
+        again = _task_as_buyer(seeded.step_id, buyer)
+        assert (again.status, again.result) == ("completed", completed.result)
+        factory_session.expire_all()
+        step = WorkflowRepository(factory_session, seeded.tenant_id).get_step_by_id(seeded.step_id)
+        assert step.error_message is None, "the refused rejection left its reason on the completed step"
+
+    @_ROUTES
+    def test_rejecting_a_pause_whose_approval_is_being_applied_is_refused(self, client, factory_session, route):
+        """``approved`` is the step between the claim and the update's result: a rejection does not take it."""
+        seeded, _ = _submit_pause_for_approval()
+        _auth_session(client, seeded.tenant_id)
+        assert WorkflowRepository(factory_session, seeded.tenant_id).claim_for_decision(seeded.step_id, "approved")
+        factory_session.commit()
+
+        response = _decide(client, seeded, route, "reject", reason="Changed my mind")
+
+        _assert_refused(client, response, route)
+        factory_session.expire_all()
+        step = WorkflowRepository(factory_session, seeded.tenant_id).get_step_by_id(seeded.step_id)
+        assert (step.status, step.error_message) == ("approved", None)
+
+    @pytest.mark.parametrize(("decision", "decided"), [("approve", "completed"), ("reject", "rejected")])
+    def test_the_media_buy_page_decides_the_step_it_names_and_no_other(
+        self, client, factory_session, decision, decided
+    ):
+        """A double submit, or a page that went stale, never decides the next waiting step."""
+        seeded, buyer = _submit_pause_for_approval()
+        later = _submit_pause(seeded.media_buy, buyer)
+        _auth_session(client, seeded.tenant_id)
+
+        first = _decide(client, seeded, "media buy page", decision, reason="No")
+        assert operator_answer(client, first)[0] == 302
+        second = _decide(client, seeded, "media buy page", decision, reason="No")
+
+        _assert_refused(client, second, "media buy page")
+        assert _task_as_buyer(seeded.step_id, buyer).status == decided
+        assert _task_as_buyer(later.step_id, buyer).status == "input-required", (
+            "the second submit of the same form decided the update submitted after it"
+        )
+
+    @pytest.mark.parametrize("decision", ["approve", "reject"])
+    def test_the_media_buy_page_refuses_a_form_that_names_no_step(self, client, factory_session, decision):
+        """A page loaded before the form named its step is asked to reload; nothing is decided."""
+        seeded, buyer = _submit_pause_for_approval()
+        _auth_session(client, seeded.tenant_id)
+
+        response = client.post(
+            f"/tenant/{seeded.tenant_id}/media-buy/{seeded.media_buy_id}/approve", data={"action": decision}
+        )
+
+        _assert_refused(client, response, "media buy page")
+        factory_session.expire_all()
+        media_buy = MediaBuyRepository(factory_session, seeded.tenant_id).get_by_id(seeded.media_buy_id)
+        assert (media_buy.is_paused, _task_as_buyer(seeded.step_id, buyer).status) == (False, "input-required")
+
+    @pytest.mark.parametrize("decision", ["approve", "reject"])
+    def test_the_media_buy_page_refuses_a_step_of_another_media_buy(self, client, factory_session, decision):
+        """The step decided on belongs to the buy the page shows."""
+        seeded, buyer = _submit_pause_for_approval()
+        other_buy = MediaBuyFactory(tenant=seeded.tenant, principal=seeded.principal, status="pending_approval")
+        _auth_session(client, seeded.tenant_id)
+
+        response = client.post(
+            f"/tenant/{seeded.tenant_id}/media-buy/{other_buy.media_buy_id}/approve",
+            data={"action": decision, "step_id": seeded.step_id},
+        )
+
+        _assert_refused(client, response, "media buy page")
+        factory_session.expire_all()
+        repository = MediaBuyRepository(factory_session, seeded.tenant_id)
+        assert repository.get_by_id(other_buy.media_buy_id).status == "pending_approval"
+        assert repository.get_by_id(seeded.media_buy_id).is_paused is False
+        assert _task_as_buyer(seeded.step_id, buyer).status == "input-required"
+
+    def test_the_media_buy_page_names_the_waiting_step_and_what_its_approval_does(self, client, factory_session):
+        """Both forms carry the step shown, and the confirmation speaks of the update, not of a new order."""
+        seeded, _ = _submit_pause_for_approval()
+        _auth_session(client, seeded.tenant_id)
+
+        page = client.get(f"/tenant/{seeded.tenant_id}/media-buy/{seeded.media_buy_id}")
+
+        assert page.status_code == 200, page.data
+        html = page.get_data(as_text=True)
+        assert html.count(f'<input type="hidden" name="step_id" value="{seeded.step_id}">') == 2
+        assert "apply the requested update to this media buy" in html
+        assert "create orders and line items" not in html
+
+    def test_approving_a_completed_pause_a_second_time_from_the_media_buy_page_is_refused(
+        self, client, factory_session
+    ):
+        seeded, buyer = _submit_pause_for_approval()
+        _auth_session(client, seeded.tenant_id)
+        assert operator_answer(client, _decide(client, seeded, "media buy page", "approve"))[0] == 302
+        completed = _task_as_buyer(seeded.step_id, buyer)
+        assert completed.status == "completed"
+
+        second = _decide(client, seeded, "media buy page", "approve")
+
+        _assert_refused(client, second, "media buy page")
+        again = _task_as_buyer(seeded.step_id, buyer)
+        assert (again.status, again.result) == ("completed", completed.result)
+
+    @_ROUTES
+    def test_rejecting_a_pause_of_a_buy_that_awaits_its_own_approval_rejects_only_the_pause(
+        self, client, factory_session, route
+    ):
+        """The step decides what a rejection applies: declining an update is not declining the buy."""
+        seeded, buyer = _submit_pause_for_approval(buy_status="pending_approval")
+        _auth_session(client, seeded.tenant_id)
+
+        response = _decide(client, seeded, route, "reject", reason="Not during the launch week")
+
+        assert response.status_code == _DECIDED[route], response.data
+        factory_session.expire_all()
+        media_buy = MediaBuyRepository(factory_session, seeded.tenant_id).get_by_id(seeded.media_buy_id)
+        assert (media_buy.status, media_buy.is_paused) == ("pending_approval", False)
+        task = _task_as_buyer(seeded.step_id, buyer)
+        assert (task.status, task.message) == ("rejected", "Not during the launch week")
+
+    @_ROUTES
+    def test_rejecting_a_submitted_pause_records_who_rejected_it(self, client, factory_session, route):
+        """Both routes reject through one helper, which leaves the admin and the reason on the step."""
+        seeded, _ = _submit_pause_for_approval()
+        login_as(client, tenant_id=seeded.tenant_id, email="approver@example.com")
+
+        response = _decide(client, seeded, route, "reject", reason="Not during the launch week")
+
+        assert response.status_code == _DECIDED[route], response.data
+        factory_session.expire_all()
+        step = WorkflowRepository(factory_session, seeded.tenant_id).get_step_by_id(seeded.step_id)
+        assert [(comment["user"], comment["text"]) for comment in step.comments][1:] == [
+            ("approver@example.com", "Rejected: Not during the launch week")
+        ], step.comments
+
+    def test_an_approved_pause_interrupted_at_the_ad_server_ends_the_task_failed(self, client, factory_session):
+        """An interrupt is not an ``Exception``; the claimed step must still not stay ``approved``."""
+        seeded, buyer = _submit_pause_for_approval()
+
+        with patch("src.adapters.mock_ad_server.MockAdServer.update_media_buy", side_effect=KeyboardInterrupt):
+            with pytest.raises(KeyboardInterrupt):
+                execute_approved_media_buy_update(seeded.step_id, seeded.tenant_id, approved_by="admin@example.com")
+
+        assert _task_as_buyer(seeded.step_id, buyer).status == "failed"
+
+
+class TestApprovalOfACreateStepIsUsedOnce:
+    """A ``create_media_buy`` step that no longer awaits approval is refused on both routes.
+
+    The step reads ``approved`` while another request books the buy. A second approval in
+    that window must not reach the ad server.
+    """
+
+    @_ROUTES
+    def test_approving_a_step_another_request_already_claimed_does_not_book_the_buy(
+        self, client, factory_session, route
+    ):
+        seeded = seed_pending_buy(starts_in_days=7)
+        _auth_session(client, seeded.tenant_id)
+        assert WorkflowRepository(factory_session, seeded.tenant_id).claim_for_decision(seeded.step_id, "approved")
+        factory_session.commit()
+
+        with patch(ADAPTER_BOUNDARY, side_effect=adapter_success) as adapter_boundary:
+            response = _decide(client, seeded, route, "approve")
+
+        _assert_refused(client, response, route)
+        adapter_boundary.assert_not_called()
+        after = read_media_buy_state(seeded.tenant_id, seeded.media_buy_id, session=factory_session)
+        assert after.status == "pending_approval"
