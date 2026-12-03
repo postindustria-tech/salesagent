@@ -191,7 +191,7 @@ No unit leg in any of the three is truncated and none exits 3. Every count above
 | `salesagent-8qela.142` | P3 | KEEP-BACKLOG | the lanes still disagree by one entry; a single cross-lane equality assertion over a complete payload grades .81, .136 and .142 at once |
 | `salesagent-8qela.143` | P3 | KEEP-BACKLOG | SCHEMA_DELTAS.md reports five already-existing bases as added; the fork-side instance of .188 (closed NOT-OURS) |
 | `salesagent-8qela.146` | P3 | KEEP-BACKLOG | two reparented webhook servers; shares start_new_session territory with .55 and .68, worth checking for one cause first |
-| `salesagent-8qela.174` | P3 | KEEP-BACKLOG | supports_webhooks=False advertised while the scheduler delivers; settle together with salesagent-3cs7o.21's backfill rather than patching the default |
+| `salesagent-8qela.174` | P3 | KEEP-BACKLOG | the default now advertises supports_webhooks=True, because the scheduler delivers for every adapter; the stored-row backfill stays with salesagent-3cs7o.21 and must write true |
 | `salesagent-8qela.177` | P3 | KEEP-BACKLOG | pre-existing non-daily registrations; closeable by a read-only query (keyed on reporting_frequency, NOT frequency) that may return zero rows |
 | `salesagent-8qela.32` | P3 | KEEP-BACKLOG | _set_class_extra_allow's silent 'missing'; 266 anonymous / 0 NAMED x-adcp-open-payload carries forward, so the branch remains unreachable rather than fixed |
 | `salesagent-8qela.38` | P3 | KEEP-BACKLOG | a perf bead; the emitter window it was waiting for has passed, so the regeneration happened without the CSE |

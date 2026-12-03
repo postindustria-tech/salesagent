@@ -49,3 +49,13 @@ def test_a_null_expires_at_is_omitted() -> None:
 def test_a_null_reporting_capabilities_row_is_served_with_the_edge_default() -> None:
     served = _served(_row(reporting_capabilities=None))
     assert served["reporting_capabilities"]["available_reporting_frequencies"] == ["daily"]
+
+
+def test_a_null_reporting_capabilities_row_advertises_reporting_webhooks() -> None:
+    """The delivery webhook scheduler sends daily reports for a buy that registers a
+    ``reporting_webhook``, whatever the adapter. The capabilities a NULL row is served with
+    must therefore say so: a buyer that reads ``supports_webhooks: false`` does not register
+    a webhook that this seller would have delivered.
+    """
+    served = _served(_row(reporting_capabilities=None))
+    assert served["reporting_capabilities"]["supports_webhooks"] is True
