@@ -568,8 +568,8 @@ class TestWorkflowDecisionOnMediaBuyUpdate:
         with patch(GAM_CLIENT_PATCH["gam_client"], return_value=gam):
             seeded, buyer = _submit_pause_for_approval(gam_line_item_id="7000001")
             _auth_session(client, seeded.tenant_id)
-            line_item_updates = gam.GetService("LineItemService").updateLineItems
-            line_item_updates.assert_not_called()
+            line_item_service = gam.GetService("LineItemService")
+            line_item_service.performLineItemAction.assert_not_called()
 
             response = client.post(
                 f"/tenant/{seeded.tenant_id}/workflows/{seeded.context_id}/steps/{seeded.step_id}/approve",
@@ -578,8 +578,10 @@ class TestWorkflowDecisionOnMediaBuyUpdate:
             )
         assert response.status_code == 200, response.data
 
-        sent = [(item["id"], item["status"]) for call in line_item_updates.call_args_list for item in call.args[0]]
-        assert sent == [("7000001", "PAUSED")], f"Google Ad Manager was sent {sent}"
+        # ``LineItem.status`` is read-only in GAM: a pause is a line item action, never a write.
+        line_item_service.updateLineItems.assert_not_called()
+        held = [(item["id"], item["status"]) for item in line_item_service.getLineItemsByStatement()["results"]]
+        assert held == [("7000001", "PAUSED")], f"Google Ad Manager holds {held}"
         assert _task_as_buyer(seeded.step_id, buyer).status == "completed"
 
     def test_approving_a_submitted_pause_from_the_media_buy_page_applies_it_too(self, client, factory_session):
