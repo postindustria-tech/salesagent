@@ -350,7 +350,10 @@ def default_reporting_capabilities() -> LibraryReportingCapabilities:
         available_reporting_frequencies=[ReportingFrequency.daily],
         expected_delay_minutes=1440,
         timezone="UTC",
-        supports_webhooks=False,
+        # True because the delivery webhook scheduler sends daily reports for a media buy
+        # that registers a ``reporting_webhook``, whatever the adapter. False would tell
+        # the buyer not to register a webhook that this seller delivers.
+        supports_webhooks=True,
         available_metrics=[AvailableMetric.impressions],
         date_range_support=DateRangeSupport.date_range,
     )
