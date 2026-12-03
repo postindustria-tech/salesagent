@@ -22,6 +22,7 @@ from src.core.exceptions import (
     AdCPAdapterError,
     AdCPCapabilityNotSupportedError,
     AdCPConfigurationError,
+    AdCPLineItemError,
     AdCPNotFoundError,
     AdCPSalesAgentError,
 )
@@ -1038,10 +1039,13 @@ class GAMOrdersManager:
             try:
                 line_item_service = self.client_manager.get_service("LineItemService")
                 created_line_items = line_item_service.createLineItems([line_item])
-                if created_line_items:
-                    line_item_id = str(created_line_items[0]["id"])
-                    created_line_item_ids.append(line_item_id)
-                    log(f"✓ Created LineItem ID: {line_item_id} for {package.name}")
+                if not created_line_items:
+                    # Stop at the first package GAM answers with no line item: the caller
+                    # pairs packages with line item ids by position.
+                    raise AdCPLineItemError()
+                line_item_id = str(created_line_items[0]["id"])
+                created_line_item_ids.append(line_item_id)
+                log(f"✓ Created LineItem ID: {line_item_id} for {package.name}")
             except Exception as e:
                 error_msg = f"Failed to create LineItem for {package.name}: {str(e)}"
                 log(f"[red]Error: {error_msg}[/red]")
