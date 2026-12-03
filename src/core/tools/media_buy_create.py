@@ -1923,9 +1923,35 @@ def execute_approved_media_buy(
         try:
             adapter = get_adapter(identity)
             if hasattr(adapter, "orders_manager") and adapter.orders_manager:
+                # Read before the approval, so a failed read is not reported as a failed
+                # approval of an order GAM has approved.
+                with MediaBuyUoW(tenant_id) as paused_uow:
+                    assert paused_uow.media_buys is not None
+                    paused_line_item_ids = [
+                        line_item_id
+                        for row in paused_uow.media_buys.get_packages(media_buy_id)
+                        if (row.package_config or {}).get("paused") and (line_item_id := stored_line_item_id(row))
+                    ]
                 approval_success = adapter.orders_manager.approve_order(order_id)
                 if approval_success:
                     logger.info(log_safe(f"[APPROVAL] Successfully approved GAM order {order_id}"))
+                    # A paused package is paused in GAM here: this is the first moment GAM
+                    # takes the pause (it refuses one on a draft order). Repeating a pause
+                    # the adapter already applied changes nothing.
+                    not_paused = (
+                        adapter.orders_manager.pause_line_items_created_paused(paused_line_item_ids)
+                        if paused_line_item_ids
+                        else []
+                    )
+                    if not_paused:
+                        # The buy is about to read failed, so nothing may stay live in GAM.
+                        archived = adapter.orders_manager.archive_order(order_id)
+                        error_msg = (
+                            f"Order {order_id} was approved, but GAM did not pause line items {not_paused}; "
+                            f"order archived: {archived}"
+                        )
+                        logger.error(log_safe(f"[APPROVAL] {error_msg}"))
+                        return _mark_approval_failed(tenant_id, media_buy_id, error_msg)
                 else:
                     # GAM approval failed - return failure so status can be updated
                     error_msg = (

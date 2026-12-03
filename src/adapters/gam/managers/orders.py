@@ -7,7 +7,7 @@ for Google Ad Manager orders.
 
 import logging
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -917,12 +917,9 @@ class GAMOrdersManager:
                 "creativeRotationType": impl_config.get("creative_rotation_type", "EVEN"),
                 "deliveryRateType": impl_config.get("delivery_rate_type", "EVENLY"),
                 **_line_item_flight(serving_start, end_time, network_time_zone),
-                # READY = ready to serve once creatives are added; PAUSED = created held,
-                # which is what media-buy/package-request.json's create-time ``paused``
-                # means ("Paused packages do not deliver impressions"). Reporting the ask
-                # without setting this would have been worse than ignoring it: the buyer
-                # would read paused=true off a line item GAM was serving.
-                "status": "PAUSED" if package.paused else "READY",
+                # No ``status``: it is read-only in GAM and ignored here. A package created
+                # paused is paused by ``pause_line_items_created_paused`` once the order is
+                # approved, because GAM refuses the action on a line item of a draft order.
             }
 
             # Add frequency caps - merge buyer's frequency cap with product config
@@ -1190,6 +1187,17 @@ class GAMOrdersManager:
         return self._perform_line_item_action(
             line_item_id, "PauseLineItems", applied_when=lambda status: status in _PAUSED_STATUSES
         )
+
+    def pause_line_items_created_paused(self, line_item_ids: Iterable[str]) -> list[str]:
+        """Pause the line items of packages the buyer created paused; return the ids GAM did not pause.
+
+        Call it after the order is approved. On a line item of a draft order GAM refuses
+        ``PauseLineItems`` with ``LineItemOperationError.NOT_APPLICABLE`` (observed
+        2026-12-03), and a ``status`` sent with ``createLineItems`` is ignored, so approval
+        is the first moment a pause can be applied. Safe to repeat: a line item that is
+        already paused counts as paused.
+        """
+        return [line_item_id for line_item_id in line_item_ids if not self.pause_line_item(line_item_id)]
 
     def resume_line_item(self, line_item_id: str) -> bool:
         """Resume a line item in GAM with the ``ResumeLineItems`` action.

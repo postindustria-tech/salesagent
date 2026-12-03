@@ -139,9 +139,13 @@ def stub_gam_client(
     * ``LineItemService.performLineItemAction`` is the way to change a line item's ``status``
       (``LineItem.status`` is "readonly"): ``PauseLineItems`` sets PAUSED and
       ``ResumeLineItems`` sets READY on the held line item the statement binds as
-      ``lineItemId``. It answers ``numChanges``, the count it changed.
+      ``lineItemId``. It answers ``numChanges``, the count it changed. On a line item the
+      network created in an order no ``Approve*`` action has approved, it raises
+      ``LineItemOperationError.NOT_APPLICABLE``, as GAM does for a draft order (observed
+      2026-12-03). A seeded line item names no order and takes the action.
     * ``OrderService.performOrderAction`` answers ``numChanges: 1``, so the adapter's
-      in-request approval takes its success branch (``approve_order``).
+      in-request approval takes its success branch (``approve_order``), and an ``Approve*``
+      action marks the order the statement binds as ``orderId`` approved.
     * The ``create*`` methods in ``GAM_CREATE_METHODS`` answer each sent object with a copy
       carrying a fresh NUMERIC id, and keep that answer in ``client.created_objects``, keyed
       by ``(service, method)``: what the network holds after the scenario. The ids are
@@ -193,10 +197,19 @@ def stub_gam_client(
     def _held_line_items() -> list[SoapObject]:
         return [*client.line_items, *created.get(("LineItemService", "createLineItems"), [])]
 
+    approved_order_ids: set[str] = set()
+
+    def _order_action(action: Mapping[str, Any], statement: Mapping[str, Any], *_a: Any, **_k: Any) -> SoapObject:
+        if action["xsi_type"].startswith("Approve"):
+            approved_order_ids.update(str(v["value"]["value"]) for v in statement["values"] if v["key"] == "orderId")
+        return SoapObject(numChanges=1)
+
     def _line_item_action(action: Mapping[str, Any], statement: Mapping[str, Any], *_a: Any, **_k: Any) -> SoapObject:
         new_status = {"PauseLineItems": "PAUSED", "ResumeLineItems": "READY"}[action["xsi_type"]]
         (line_item_id,) = [str(v["value"]["value"]) for v in statement["values"] if v["key"] == "lineItemId"]
         changed = [item for item in _held_line_items() if str(item["id"]) == line_item_id]
+        if any("orderId" in item and str(item["orderId"]) not in approved_order_ids for item in changed):
+            raise gam_fault("LineItemOperationError.NOT_APPLICABLE")
         for item in changed:
             item["status"] = new_status
         return SoapObject(numChanges=len(changed))
@@ -206,7 +219,7 @@ def stub_gam_client(
             getLineItemsByStatement=MagicMock(side_effect=lambda *_args: SoapObject(results=_held_line_items())),
             performLineItemAction=MagicMock(side_effect=_line_item_action),
         ),
-        "OrderService": MagicMock(performOrderAction=MagicMock(return_value=SoapObject(numChanges=1))),
+        "OrderService": MagicMock(performOrderAction=MagicMock(side_effect=_order_action)),
         "NetworkService": MagicMock(
             getCurrentNetwork=MagicMock(
                 return_value=SoapObject(timeZone=network_time_zone),

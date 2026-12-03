@@ -694,6 +694,7 @@ class GoogleAdManager(AdServerAdapter):
             # GAM requires line items to exist before an order can be APPROVED
             # Try once - if forecasting not ready, start background task
             self.log(f"[cyan]Attempting to approve GAM Order {order_id} (max_retries=1)[/cyan]")
+            approval_success = False
             try:
                 approval_success = self.orders_manager.approve_order(order_id, max_retries=1)
                 if approval_success:
@@ -734,6 +735,30 @@ class GoogleAdManager(AdServerAdapter):
             except Exception as approval_error:
                 # Non-fatal error - order and line items were created successfully
                 self.log(f"[yellow]Warning: Could not approve order {order_id}: {approval_error}[/yellow]")
+
+            # media-buy/package-request.json's create-time ``paused``: "Paused packages do
+            # not deliver impressions". GAM takes a pause only once the order is approved.
+            # strict: a line item id that is missing would pair a flag with the wrong line item.
+            created_paused = [
+                line_item_id for package, line_item_id in zip(packages, line_item_ids, strict=True) if package.paused
+            ]
+            if created_paused and approval_success:
+                not_paused = self.orders_manager.pause_line_items_created_paused(created_paused)
+                if not_paused:
+                    # The order is approved and the buy is about to be reported failed, so
+                    # nothing may stay live in GAM: archive the order before raising.
+                    archived = self.orders_manager.archive_order(order_id)
+                    self.log(
+                        f"[red]Error: GAM did not pause line items {not_paused} of order {order_id}; "
+                        f"order archived: {archived}[/red]"
+                    )
+                    raise AdCPLineItemError()
+                self.log(f"✓ Paused {len(created_paused)} line items of packages created paused")
+            elif created_paused:
+                self.log(
+                    f"[yellow]Warning: line items {created_paused} are not paused yet: "
+                    f"order {order_id} is not approved[/yellow]"
+                )
 
         except AdCPSalesAgentError:
             raise
@@ -1394,6 +1419,13 @@ class GoogleAdManager(AdServerAdapter):
                         )
 
                     self.log(f"✓ {action_verb} package {package_id} in GAM")
+
+                    # The stored flag follows GAM: get_media_buys reads it, and the seller's
+                    # approval pauses the line items of packages whose flag is set.
+                    repo.update_package_config(
+                        media_buy_id, package_id, {**media_package.package_config, "paused": is_pause}
+                    )
+                    session.commit()
 
                     # Return affected package with paused state
                     affected_package = AffectedPackage(
