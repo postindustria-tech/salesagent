@@ -198,6 +198,9 @@ def stub_gam_client(
     * ``LineItemService.performLineItemAction`` is the way to change that ``status``:
       ``PauseLineItems`` sets PAUSED and ``ResumeLineItems`` sets READY on the held line item
       the statement binds as ``lineItemId``. It answers ``numChanges``, the count it changed.
+      On a line item the network created in an order it created and no approval action has
+      approved, it raises ``LineItemOperationError.NOT_APPLICABLE``, as GAM does for a draft
+      order (observed 2026-12-03). A seeded line item names no such order and takes the action.
     * ``OrderService.performOrderAction`` answers ``numChanges: 1``, so the adapter's
       in-request approval takes its success branch (``approve_order``). An approval action
       (``ApproveOrders``, ``ApproveAndOverbookOrders``) sets ``status`` APPROVED on the order it
@@ -263,6 +266,13 @@ def stub_gam_client(
         new_status = {"PauseLineItems": "PAUSED", "ResumeLineItems": "READY"}[action["xsi_type"]]
         line_item_id = _bound(statement)["lineItemId"]
         changed = [item for item in _held_line_items() if str(item["id"]) == line_item_id]
+        draft_order_ids = {
+            str(order["id"])
+            for order in created.get(("OrderService", "createOrders"), [])
+            if order.get("status") != "APPROVED"
+        }
+        if any(str(item.get("orderId")) in draft_order_ids for item in changed):
+            raise gam_fault("LineItemOperationError.NOT_APPLICABLE")
         for item in changed:
             item["status"] = new_status
         return SoapObject(numChanges=len(changed))

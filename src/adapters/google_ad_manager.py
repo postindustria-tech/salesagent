@@ -736,7 +736,15 @@ class GoogleAdManager(AdServerAdapter):
             # Approve the order now that it has line items
             # GAM requires line items to exist before an order can be APPROVED
             # Try once - if forecasting not ready, start background task
+            # The line items to pause once the order is approved. Paired before the approval,
+            # so a missing line item id fails the create while the order is still a draft.
+            # strict: a missing id would pair a flag with the wrong line item.
+            created_paused = [
+                line_item_id for package, line_item_id in zip(packages, line_item_ids, strict=True) if package.paused
+            ]
+
             self.log(f"[cyan]Attempting to approve GAM Order {order_id} (max_retries=1)[/cyan]")
+            approval_success = False
             try:
                 approval_success = self.orders_manager.approve_order(order_id, max_retries=1)
                 if approval_success:
@@ -777,6 +785,26 @@ class GoogleAdManager(AdServerAdapter):
             except Exception as approval_error:
                 # Non-fatal error - order and line items were created successfully
                 self.log(f"[yellow]Warning: Could not approve order {order_id}: {approval_error}[/yellow]")
+
+            # media-buy/package-request.json's create-time ``paused``: "Paused packages do
+            # not deliver impressions". GAM takes a pause only once the order is approved.
+            if created_paused and approval_success:
+                not_paused = self.orders_manager.pause_line_items_created_paused(created_paused)
+                if not_paused:
+                    # The order is approved and the buy is about to be reported failed, so
+                    # nothing may stay live in GAM: archive the order before raising.
+                    archived = self.orders_manager.archive_order(order_id)
+                    self.log(
+                        f"[red]Error: GAM did not pause line items {not_paused} of order {order_id}; "
+                        f"order archived: {archived}[/red]"
+                    )
+                    raise AdCPLineItemError()
+                self.log(f"✓ Paused {len(created_paused)} line items of packages created paused")
+            elif created_paused:
+                self.log(
+                    f"[yellow]Warning: line items {created_paused} are not paused yet: "
+                    f"order {order_id} is not approved[/yellow]"
+                )
 
         except AdCPSalesAgentError:
             raise

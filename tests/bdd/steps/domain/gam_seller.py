@@ -182,6 +182,14 @@ def given_buyer_packages_over_flight(ctx: dict, days: int, datatable: Any) -> No
     )
 
 
+@given("the buyer asks for the first of those packages to be created paused")
+def given_first_package_created_paused(ctx: dict) -> None:
+    """``paused: true`` on the first package of the request (media-buy/package-request.json)."""
+    from tests.bdd.steps.generic.given_media_buy import _ensure_request_defaults
+
+    _ensure_request_defaults(ctx)["packages"][0]["paused"] = True
+
+
 @given("the buyer already has another active media buy with this seller")
 def given_buyer_has_another_active_buy(ctx: dict) -> None:
     """One more buy of this principal, active and mid-flight, with one package.
@@ -1232,6 +1240,20 @@ def then_gam_line_item_manual_rotation(ctx: dict, line_item: str) -> None:
     """GAM holds the line item on MANUAL rotation (``LineItem.creativeRotationType``), which it needs to honour weights."""
     rotation = ctx["env"].gam_line_item(line_item).get("creativeRotationType")
     assert rotation == "MANUAL", f"expected GAM to hold line item {line_item} on MANUAL rotation; it holds {rotation}"
+
+
+@then("Google Ad Manager holds the first line item paused and the second not paused")
+def then_gam_holds_first_line_item_paused(ctx: dict) -> None:
+    """The status GAM holds per created line item; one no action touched carries none."""
+    held = [line_item.get("status") for line_item in _line_items_created(ctx)]
+    assert held == ["PAUSED", None], f"expected the first line item PAUSED and the second untouched; GAM holds {held}"
+
+
+@then("Google Ad Manager was sent no status with a new line item")
+def then_gam_was_sent_no_line_item_status(ctx: dict) -> None:
+    """``LineItem.status`` is read-only in GAM: a status sent with a create is ignored, so none is sent."""
+    sent = ctx["env"].gam_objects_sent("LineItemService", "createLineItems")
+    assert sent and all("status" not in line_item for line_item in sent), f"line items sent to GAM: {sent}"
 
 
 @then("Google Ad Manager changed no line item")
