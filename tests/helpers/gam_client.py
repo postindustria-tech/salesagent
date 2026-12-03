@@ -195,6 +195,9 @@ def stub_gam_client(
     * ``LineItemService.updateLineItems`` replaces each sent line item's fields on the one it holds by ``id``
       (an id it does not hold raises ``gam_fault``), except ``status``:
       ``LineItemSummary.status`` is "readonly" (Ad Manager API v202602).
+    * ``LineItemService.performLineItemAction`` is the way to change that ``status``:
+      ``PauseLineItems`` sets PAUSED and ``ResumeLineItems`` sets READY on the held line item
+      the statement binds as ``lineItemId``. It answers ``numChanges``, the count it changed.
     * ``OrderService.performOrderAction`` answers ``numChanges: 1``, so the adapter's
       in-request approval takes its success branch (``approve_order``). An approval action
       (``ApproveOrders``, ``ApproveAndOverbookOrders``) sets ``status`` APPROVED on the order it
@@ -256,6 +259,14 @@ def stub_gam_client(
     def _update_line_items(objects: list[Any], *_args: Any, **_kwargs: Any) -> list[SoapObject]:
         return _update_held(_held_line_items(), objects, readonly=("status",))
 
+    def _line_item_action(action: Mapping[str, Any], statement: Mapping[str, Any], *_a: Any, **_k: Any) -> SoapObject:
+        new_status = {"PauseLineItems": "PAUSED", "ResumeLineItems": "READY"}[action["xsi_type"]]
+        line_item_id = _bound(statement)["lineItemId"]
+        changed = [item for item in _held_line_items() if str(item["id"]) == line_item_id]
+        for item in changed:
+            item["status"] = new_status
+        return SoapObject(numChanges=len(changed))
+
     def _order_action(action: Mapping[str, Any], statement: Mapping[str, Any], *_a: Any, **_k: Any) -> SoapObject:
         if action["xsi_type"] in ("ApproveOrders", "ApproveAndOverbookOrders"):
             bound = _bound(statement)
@@ -287,6 +298,7 @@ def stub_gam_client(
                 )
             ),
             updateLineItems=MagicMock(side_effect=_update_line_items),
+            performLineItemAction=MagicMock(side_effect=_line_item_action),
         ),
         "OrderService": MagicMock(performOrderAction=MagicMock(side_effect=_order_action)),
         "NetworkService": MagicMock(
