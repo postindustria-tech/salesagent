@@ -136,6 +136,10 @@ def stub_gam_client(
     * ``LineItemService.getLineItemsByStatement`` answers the line items the network holds,
       read at call time: ``client.line_items`` (seeded from ``line_items``; a test adds held
       line items there), then the line items it created.
+    * ``LineItemService.performLineItemAction`` is the way to change a line item's ``status``
+      (``LineItem.status`` is "readonly"): ``PauseLineItems`` sets PAUSED and
+      ``ResumeLineItems`` sets READY on the held line item the statement binds as
+      ``lineItemId``. It answers ``numChanges``, the count it changed.
     * ``OrderService.performOrderAction`` answers ``numChanges: 1``, so the adapter's
       in-request approval takes its success branch (``approve_order``).
     * The ``create*`` methods in ``GAM_CREATE_METHODS`` answer each sent object with a copy
@@ -186,13 +190,21 @@ def stub_gam_client(
 
         return _answer
 
+    def _held_line_items() -> list[SoapObject]:
+        return [*client.line_items, *created.get(("LineItemService", "createLineItems"), [])]
+
+    def _line_item_action(action: Mapping[str, Any], statement: Mapping[str, Any], *_a: Any, **_k: Any) -> SoapObject:
+        new_status = {"PauseLineItems": "PAUSED", "ResumeLineItems": "READY"}[action["xsi_type"]]
+        (line_item_id,) = [str(v["value"]["value"]) for v in statement["values"] if v["key"] == "lineItemId"]
+        changed = [item for item in _held_line_items() if str(item["id"]) == line_item_id]
+        for item in changed:
+            item["status"] = new_status
+        return SoapObject(numChanges=len(changed))
+
     services: dict[str, MagicMock] = {
         "LineItemService": MagicMock(
-            getLineItemsByStatement=MagicMock(
-                side_effect=lambda *_args: SoapObject(
-                    results=[*client.line_items, *created.get(("LineItemService", "createLineItems"), [])]
-                )
-            )
+            getLineItemsByStatement=MagicMock(side_effect=lambda *_args: SoapObject(results=_held_line_items())),
+            performLineItemAction=MagicMock(side_effect=_line_item_action),
         ),
         "OrderService": MagicMock(performOrderAction=MagicMock(return_value=SoapObject(numChanges=1))),
         "NetworkService": MagicMock(
