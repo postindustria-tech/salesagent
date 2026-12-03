@@ -733,16 +733,16 @@ class GoogleAdManager(AdServerAdapter):
             # NOTE: platform_line_item_id persistence is handled by media_buy_create.py
             # from AdapterCreateResult.platform_line_item_ids.
 
-            # Approve the order now that it has line items
-            # GAM requires line items to exist before an order can be APPROVED
-            # Try once - if forecasting not ready, start background task
             # The line items to pause once the order is approved. Paired before the approval,
             # so a missing line item id fails the create while the order is still a draft.
-            # strict: a missing id would pair a flag with the wrong line item.
+            # The zip is strict, because a missing id pairs a paused flag with the wrong line item.
             created_paused = [
                 line_item_id for package, line_item_id in zip(packages, line_item_ids, strict=True) if package.paused
             ]
 
+            # Approve the order now that it has line items
+            # GAM requires line items to exist before an order can be APPROVED
+            # Try once - if forecasting not ready, start background task
             self.log(f"[cyan]Attempting to approve GAM Order {order_id} (max_retries=1)[/cyan]")
             approval_success = False
             try:
@@ -820,7 +820,7 @@ class GoogleAdManager(AdServerAdapter):
         # Check if activation approval is needed (guaranteed line items require human approval)
         # package_id -> line item id, from the parallel packages / line_item_ids arrays
         platform_line_item_ids = {
-            package.package_id: line_item_id for package, line_item_id in zip(packages, line_item_ids, strict=False)
+            package.package_id: line_item_id for package, line_item_id in zip(packages, line_item_ids, strict=True)
         }
         self.log(f"[DEBUG] Created platform_line_item_ids mapping: {platform_line_item_ids}")
 
