@@ -702,6 +702,7 @@ class GoogleAdManager(AdServerAdapter):
             # Try once - if forecasting not ready, start background task
             self.log(f"[cyan]Attempting to approve GAM Order {order_id} (max_retries=1)[/cyan]")
             approval_success = False
+            background_approval_started = False
             try:
                 approval_success = self.orders_manager.approve_order(order_id, max_retries=1)
                 if approval_success:
@@ -735,7 +736,9 @@ class GoogleAdManager(AdServerAdapter):
                             webhook_url=webhook_url,
                             max_attempts=12,  # 2 minutes with 10 second intervals
                             poll_interval_seconds=10,
+                            line_item_ids_to_pause=created_paused,
                         )
+                        background_approval_started = True
                         self.log(f"✓ Started background approval polling (job: {approval_id})")
                     except ValueError as e:
                         self.log(f"[red]Failed to start background approval: {e}[/red]")
@@ -746,17 +749,16 @@ class GoogleAdManager(AdServerAdapter):
             # media-buy/package-request.json's create-time ``paused``: "Paused packages do
             # not deliver impressions". GAM takes a pause only once the order is approved.
             if created_paused and approval_success:
-                not_paused = self.orders_manager.pause_line_items_created_paused(created_paused)
-                if not_paused:
-                    # The order is approved and the buy is about to be reported failed, so
-                    # nothing may stay live in GAM: archive the order before raising.
-                    archived = self.orders_manager.archive_order(order_id)
-                    self.log(
-                        f"[red]Error: GAM did not pause line items {not_paused} of order {order_id}; "
-                        f"order archived: {archived}[/red]"
-                    )
+                pause_failure = self.orders_manager.pause_created_paused_or_archive(order_id, created_paused)
+                if pause_failure:
+                    self.log(f"[red]Error: {pause_failure}[/red]")
                     raise AdCPLineItemError()
                 self.log(f"✓ Paused {len(created_paused)} line items of packages created paused")
+            elif created_paused and background_approval_started:
+                self.log(
+                    f"[yellow]Line items {created_paused} are not paused yet: order {order_id} is not "
+                    f"approved. The background approval pauses them once it approves the order.[/yellow]"
+                )
             elif created_paused:
                 self.log(
                     f"[yellow]Warning: line items {created_paused} are not paused yet: "
