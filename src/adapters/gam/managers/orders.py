@@ -1226,6 +1226,34 @@ class GAMOrdersManager:
         """
         return [line_item_id for line_item_id in line_item_ids if not self.pause_line_item(line_item_id)]
 
+    def pause_created_paused_or_archive(self, order_id: str, line_item_ids: Iterable[str]) -> str | None:
+        """Pause the line items of packages created paused in an approved order; return why it failed, or None.
+
+        media-buy/package-request.json: "Paused packages do not deliver impressions". Every
+        path that approves an order calls this right after its approval, because GAM takes
+        the pause only then.
+
+        A line item GAM did not pause is tried a second time: one path may run next to
+        another that approves the same order, and one transient GAM error must not undo a
+        buy the other has completed. When a line item is still not paused, the order is
+        archived, because the caller is about to report a failure and nothing may stay live
+        in GAM behind it. The returned text names the line items and says whether the
+        archive worked.
+        """
+        not_paused = self.pause_line_items_created_paused(line_item_ids)
+        if not_paused:
+            not_paused = self.pause_line_items_created_paused(not_paused)
+        if not not_paused:
+            return None
+        try:
+            archived = self.archive_order(order_id)
+        except Exception as exception:
+            logger.error(f"Archiving order {order_id} after a failed pause raised: {exception}")
+            archived = False
+        return (
+            f"Order {order_id} was approved, but GAM did not pause line items {not_paused}; order archived: {archived}"
+        )
+
     def resume_line_item(self, line_item_id: str) -> bool:
         """Resume a line item in GAM with the ``ResumeLineItems`` action.
 
