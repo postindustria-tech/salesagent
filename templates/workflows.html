@@ -97,16 +97,13 @@
                         </td>
                         <td>{{ buy.created_at.strftime('%Y-%m-%d %H:%M') if buy.created_at else 'N/A' }}</td>
                         <td>
+                            {% set detail_url = url_for('operations.media_buy_detail', tenant_id=tenant.tenant_id, media_buy_id=buy.media_buy_id) %}
                             {% if buy.status == 'pending_approval' %}
-                            <a href="{{ request.script_root }}/tenant/{{ tenant.tenant_id }}/media-buy/{{ buy.media_buy_id }}/approve" class="btn btn-sm btn-primary" title="Review and Approve">
+                            <a href="{{ detail_url }}" class="btn btn-sm btn-primary" title="Review and Approve">
                                 Review & Approve
                             </a>
-                            {% elif buy.status == 'active' %}
-                            <a href="{{ script_name }}/tenant/{{ tenant.tenant_id }}/media-buy/{{ buy.media_buy_id }}" class="btn btn-sm btn-link" title="View Details">
-                                View Details
-                            </a>
                             {% else %}
-                            <a href="{{ script_name }}/tenant/{{ tenant.tenant_id }}/media-buy/{{ buy.media_buy_id }}" class="btn btn-sm btn-link" title="View Details">
+                            <a href="{{ detail_url }}" class="btn btn-sm btn-link" title="View Details">
                                 View Details
                             </a>
                             {% endif %}
