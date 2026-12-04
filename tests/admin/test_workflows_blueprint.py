@@ -5,6 +5,7 @@ Requires PostgreSQL (integration_db fixture).
 """
 
 import asyncio
+import re
 import uuid
 from datetime import UTC, datetime
 from unittest.mock import patch
@@ -162,6 +163,22 @@ class TestWorkflowsList:
         response = client.get(f"/tenant/{test_tenant}/workflows")
         html = response.data.decode()
         assert "pending_approval" in html or "pending" in html.lower()
+
+    def test_review_and_approve_opens_the_page_that_holds_the_approval_form(self, client, factory_session):
+        """The Review & Approve link of a pending buy opens the page that holds the approval form."""
+        seeded = seed_pending_buy(starts_in_days=7)
+        _auth_session(client, seeded.tenant_id)
+
+        html = client.get(f"/tenant/{seeded.tenant_id}/workflows").data.decode()
+        link = re.search(rf'href="([^"]*{re.escape(seeded.media_buy_id)}[^"]*)"[^>]*title="Review and Approve"', html)
+        assert link is not None, "the workflows page shows no Review & Approve link for the pending buy"
+
+        response = client.get(link.group(1))
+
+        assert response.status_code == 200, f"{link.group(1)} answered {response.status_code}"
+        review_page = response.data.decode()
+        assert 'id="approveBtn"' in review_page, "the page shows no Approve button for the pending buy"
+        assert f'name="step_id" value="{seeded.step_id}"' in review_page
 
 
 class TestWorkflowApproval:
