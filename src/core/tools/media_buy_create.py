@@ -1504,20 +1504,13 @@ def execute_approved_media_buy(
                     # A paused package is paused in GAM here: this is the first moment GAM
                     # takes the pause (it refuses one on a draft order). Repeating a pause
                     # the adapter already applied changes nothing.
-                    not_paused = (
-                        adapter.orders_manager.pause_line_items_created_paused(paused_line_item_ids)
+                    pause_failure = (
+                        adapter.orders_manager.pause_created_paused_or_archive(order_id, paused_line_item_ids)
                         if paused_line_item_ids
-                        else []
+                        else None
                     )
-                    if not_paused:
-                        # The buy is about to read failed, so nothing may stay live in GAM.
-                        archived = adapter.orders_manager.archive_order(order_id)
-                        logger.error(
-                            log_safe(
-                                f"[APPROVAL] Order {order_id} was approved, but GAM did not pause line items "
-                                f"{not_paused}; order archived: {archived}"
-                            )
-                        )
+                    if pause_failure:
+                        logger.error(log_safe(f"[APPROVAL] {pause_failure}"))
                         return _mark_approval_failed(
                             tenant_id,
                             media_buy_id,
