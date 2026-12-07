@@ -224,7 +224,7 @@ _ENDED_STEP_STATUSES = ("completed", "failed", "rejected")
 #: The statuses a step waits for the seller's approval in. The tools write
 #: ``requires_approval``; ``pending_approval`` is the older spelling the admin's approve
 #: routes have always accepted beside it.
-_AWAITING_APPROVAL_STATUSES = ("requires_approval", "pending_approval")
+AWAITING_APPROVAL_STATUSES = ("requires_approval", "pending_approval")
 
 
 class WorkflowRepository(Repository):
@@ -672,7 +672,7 @@ class WorkflowRepository(Repository):
         UPDATE within the tenant, so a step is decided once: of two concurrent decisions
         the second waits on the row, then matches nothing. Returns False, and writes
         nothing, when the step is missing, belongs to another tenant, or does not await
-        approval (``_AWAITING_APPROVAL_STATUSES``). So a step that ended or was already
+        approval (``AWAITING_APPROVAL_STATUSES``). So a step that ended or was already
         approved is never moved back to ``approved``, and a rejection never overwrites an
         approval that is being applied or was applied.
 
@@ -686,7 +686,7 @@ class WorkflowRepository(Repository):
             update(WorkflowStep)
             .where(
                 WorkflowStep.step_id == step_id,
-                WorkflowStep.status.in_(_AWAITING_APPROVAL_STATUSES),
+                WorkflowStep.status.in_(AWAITING_APPROVAL_STATUSES),
                 WorkflowStep.context_id.in_(select(DBContext.context_id).where(DBContext.tenant_id == self._tenant_id)),
             )
             .values(**values)
