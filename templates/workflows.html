@@ -99,11 +99,11 @@
                         <td>
                             {% set detail_url = url_for('operations.media_buy_detail', tenant_id=tenant.tenant_id, media_buy_id=buy.media_buy_id) %}
                             {% if buy.status == 'pending_approval' %}
-                            <a href="{{ detail_url }}" class="btn btn-sm btn-primary" title="Review and Approve">
+                            <a href="{{ detail_url|safe_url }}" class="btn btn-sm btn-primary" title="Review and Approve">
                                 Review & Approve
                             </a>
                             {% else %}
-                            <a href="{{ detail_url }}" class="btn btn-sm btn-link" title="View Details">
+                            <a href="{{ detail_url|safe_url }}" class="btn btn-sm btn-link" title="View Details">
                                 View Details
                             </a>
                             {% endif %}
