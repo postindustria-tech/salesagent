@@ -142,9 +142,12 @@ class TestTenantDashboard:
         # Should calculate metrics without errors
         assert response.status_code == 200
 
-        # Check for metrics display (live media buys, total revenue, etc.)
+        # Check for metrics display (live media buys, booked budget, etc.)
         # Look for key dashboard elements rather than broad error checking
-        assert b"Total Revenue" in response.data
+        assert b'<div class="metric-label">Booked Budget</div>' in response.data
+        # The activity feed's Review & Approve opens the workflows page; the old task URL had no route.
+        assert b"/tenant/test_metrics/workflows`" in response.data
+        assert b"/tasks/${taskId}/approve" not in response.data
         assert b"Live Media Buys" in response.data
         assert b"Needs Attention" in response.data
 
