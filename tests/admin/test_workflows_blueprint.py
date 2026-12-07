@@ -18,9 +18,9 @@ from src.core.database.database_session import get_db_session
 from src.core.database.models import Context, PersistedMediaBuyStatus, Principal, Tenant, WorkflowStep
 from src.core.database.repositories import MediaBuyRepository
 from src.core.database.repositories.workflow import WorkflowRepository
-from src.core.exceptions import AdCPConfigurationError, AdCPTaskNotFoundError
+from src.core.exceptions import AdCPConfigurationError, AdCPGoneError, AdCPTaskNotFoundError
 from src.core.resolved_identity import AccountIdentity, identity_of
-from src.core.schemas import GetTaskStatusRequest, GetTaskStatusResponse
+from src.core.schemas import GetTaskStatusRequest, GetTaskStatusResponse, UpdateMediaBuyRequest
 from src.core.tools.media_buy_update import _update_media_buy_impl, execute_approved_media_buy_update
 from src.core.tools.task_management import _get_task_status_impl
 from tests.factories import (
@@ -518,6 +518,22 @@ def _decide(client, seeded: SeededBuy, route: str, decision: str, *, step_id: st
     )
 
 
+def _update_of(seeded: SeededBuy, **changes) -> UpdateMediaBuyRequest:
+    """The buyer's ``update_media_buy`` request for the buy of *seeded*, with *changes*."""
+    return UpdateMediaBuyRequestFactory(
+        media_buy_id=seeded.media_buy_id, account={"account_id": seeded.media_buy.account_id}, **changes
+    )
+
+
+def _paused_by_an_approved_pause(client) -> tuple[SeededBuy, AccountIdentity]:
+    """A buy the buyer paused and the seller approved: the pause flag is set, the stored status is ``active``."""
+    seeded, buyer = _submit_pause_for_approval()
+    _auth_session(client, seeded.tenant_id)
+    response = _decide(client, seeded, "workflow step", "approve")
+    assert response.status_code == 200, response.data
+    return seeded, buyer
+
+
 def _assert_refused(client, response, route: str) -> None:
     """A decision that was not taken: 409 on the JSON route, a redirect with one non-success flash on the page."""
     if route == "workflow step":
@@ -574,6 +590,60 @@ class TestWorkflowDecisionOnMediaBuyUpdate:
         assert task.status == "completed", f"the seller approved the pause, and the buyer's task reads {task.status}"
         assert task.result is not None
         assert (task.result["media_buy_id"], task.result["media_buy_status"]) == (seeded.media_buy_id, "paused")
+
+    def test_a_buy_paused_by_an_approved_pause_is_resumed_by_an_approved_resume(self, client, factory_session):
+        """The update tool allows what ``get_media_buys`` lists for the buy: a paused buy offers ``resume``.
+
+        A buy-level pause sets the pause flag and keeps the stored status ``active``. Both
+        tools must report the buy as paused, or the buyer is told to resume and then refused.
+        The approved resume runs the same check a second time, and the buy serves again.
+        """
+        seeded, buyer = _paused_by_an_approved_pause(client)
+
+        resumed = _update_media_buy_impl(_update_of(seeded, paused=False), buyer)
+        assert resumed.status == "submitted", (
+            f"the resume of a paused buy must await approval; it answered {resumed.status}"
+        )
+        response = _decide(client, seeded, "workflow step", "approve", step_id=resumed.task_id)
+        assert response.status_code == 200, response.data
+
+        factory_session.expire_all()
+        media_buy = MediaBuyRepository(factory_session, seeded.tenant_id).get_by_id(seeded.media_buy_id)
+        assert media_buy.is_paused is False, "the seller approved the resume, and the buy is still paused"
+        task = _task_as_buyer(resumed.task_id, buyer)
+        assert task.status == "completed", f"the seller approved the resume, and the buyer's task reads {task.status}"
+        assert task.result is not None
+        assert task.result["media_buy_status"] == "active"
+
+    def test_a_second_pause_of_a_paused_buy_is_refused(self, client, factory_session):
+        """A paused buy does not offer ``pause``; the refusal names the status the buyer reads.
+
+        The class of the refusal is not what this grades. update_media_buy.mdx gives an action
+        that is not offered ``ACTION_NOT_ALLOWED``; this seller answers ``INVALID_STATE`` for
+        every refused action, paused buy or not.
+        """
+        seeded, buyer = _paused_by_an_approved_pause(client)
+
+        with pytest.raises(AdCPGoneError) as refusal:
+            _update_media_buy_impl(_update_of(seeded, paused=True), buyer)
+
+        assert refusal.value.details.current_status == "paused"
+        assert refusal.value.details.disallowed_actions == ["pause"]
+
+    def test_a_package_update_of_a_paused_buy_is_still_accepted(self, client, factory_session):
+        """specification.mdx lists ``update_packages`` among the actions of a paused buy."""
+        seeded, buyer = _paused_by_an_approved_pause(client)
+        package_id = (
+            MediaBuyRepository(factory_session, seeded.tenant_id).get_packages(seeded.media_buy_id)[0].package_id
+        )
+
+        updated = _update_media_buy_impl(
+            _update_of(seeded, packages=[{"package_id": package_id, "paused": True}]), buyer
+        )
+
+        assert updated.status == "submitted", (
+            f"a package update of a paused buy must await approval; it answered {updated.status}"
+        )
 
     def test_approving_a_submitted_pause_pauses_the_line_item_in_google_ad_manager(self, client, factory_session):
         """The real GoogleAdManager adapter runs; only Google's SOAP client is stood in.
