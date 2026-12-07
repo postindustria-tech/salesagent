@@ -65,7 +65,7 @@
                 <thead>
                     <tr>
                         <th>ID</th>
-                        <th>Order Name</th>
+                        <th>Name</th>
                         <th>Advertiser</th>
                         <th>Budget</th>
                         <th>Start Date</th>
@@ -79,7 +79,7 @@
                     {% for buy in media_buys %}
                     <tr id="{{ buy.media_buy_id }}" data-status="{{ buy.status }}">
                         <td><code>{{ buy.media_buy_id }}</code></td>
-                        <td>{{ buy.order_name }}</td>
+                        <td>{{ buy.name or buy.order_name }}</td>
                         <td>{{ buy.advertiser_name }}</td>
                         <td>${{ "{:,.0f}".format(buy.budget) }}</td>
                         <td>{{ buy.start_date }}</td>
@@ -168,7 +168,7 @@
                             <span class="status status-completed">Completed</span>
                             {% elif task.status == 'failed' %}
                             <span class="status status-error">Failed</span>
-                            {% elif task.status == 'pending_approval' %}
+                            {% elif task.status in ('pending_approval', 'requires_approval') %}
                             <span class="status status-pending">Pending Approval</span>
                             {% elif task.status == 'in_progress' %}
                             <span class="status status-pending">In Progress</span>
@@ -437,7 +437,7 @@ function filterTasks() {
 
         if (filter === 'all') {
             show = true;
-        } else if (filter === 'pending' && (status === 'pending' || status === 'pending_approval' || status === 'in_progress')) {
+        } else if (filter === 'pending' && (status === 'pending' || status === 'pending_approval' || status === 'requires_approval' || status === 'in_progress')) {
             show = true;
         } else if (filter === 'completed' && status === 'completed') {
             show = true;

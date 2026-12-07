@@ -170,7 +170,7 @@ def pending_media_buy(
     )
 
 
-def seed_pending_buy(*, starts_in_days: int, status: str = "pending_approval") -> SeededBuy:
+def seed_pending_buy(*, starts_in_days: int, status: str = "pending_approval", **media_buy_fields: Any) -> SeededBuy:
     """Seed a tenant + product + pending-approval buy + its approval step.
 
     The buy carries everything ``execute_approved_media_buy`` reconstructs from: a
@@ -183,7 +183,7 @@ def seed_pending_buy(*, starts_in_days: int, status: str = "pending_approval") -
 
     ``status`` seeds the buy's starting state — ``pending_creatives`` for the
     creative-approval route, which unblocks a buy that is already waiting rather than
-    approving one from scratch.
+    approving one from scratch. ``media_buy_fields`` are further columns of the buy row.
 
     Requires the factories to be bound to a session (the ``factory_session`` fixture).
     """
@@ -212,6 +212,7 @@ def seed_pending_buy(*, starts_in_days: int, status: str = "pending_approval") -
         flight_days=30,
         media_buy_id=media_buy_id,
         status=status,
+        **media_buy_fields,
     )
     # The row's budget and package_config (with the pricing_info the approval books from)
     # come from the raw_request package, as production's pending writer writes them.

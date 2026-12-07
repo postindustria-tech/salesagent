@@ -510,7 +510,7 @@
 <!-- Key Metrics -->
 <div class="dashboard-grid">
     <div class="metric-card revenue">
-        <div class="metric-label">Total Revenue (30d)</div>
+        <div class="metric-label">Booked Budget</div>
         <div class="metric-value">${{ "{:,.0f}".format(metrics.total_revenue) }}</div>
         <div class="metric-change {{ 'positive' if metrics.revenue_change > 0 else 'negative' if metrics.revenue_change < 0 else 'neutral' }}">
             {% if metrics.revenue_change > 0 %}
@@ -751,7 +751,7 @@
 <!-- Revenue Chart -->
 <div class="revenue-chart">
     <div class="chart-header">
-        <h3>Revenue by Advertiser</h3>
+        <h3>Booked Budget</h3>
         <div class="chart-filters">
             <button class="filter-button active" data-period="7d">7 Days</button>
             <button class="filter-button" data-period="30d">30 Days</button>
@@ -776,7 +776,7 @@
                 <th>Media Buy ID</th>
                 <th>Status</th>
                 <th>Budget</th>
-                <th>Spend</th>
+                <th title="Estimated from the budget and the flight dates, not from delivery">Est. Spend</th>
                 <th>Created</th>
             </tr>
         </thead>
@@ -1015,7 +1015,6 @@ function addActivity(activity, isNewActivity = true) {
     const safePrimary = activity.details ? escapeHtml(activity.details.primary) : '';
     const safeSecondary = activity.details && activity.details.secondary ? escapeHtml(activity.details.secondary) : '';
     const safeTimeRelative = escapeHtml(activity.time_relative);
-    const safeTaskId = activity.full_details && activity.full_details.task_id ? escapeHtmlAttr(activity.full_details.task_id) : '';
     const safeMediaBuyId = activity.full_details && activity.full_details.media_buy_id ? escapeHtmlAttr(activity.full_details.media_buy_id) : '';
 
     // Determine icon based on activity type
@@ -1108,7 +1107,7 @@ function addActivity(activity, isNewActivity = true) {
 
                     ${activity.action_required ? `
                         <div class="action-buttons">
-                            <button class="btn btn-primary" onclick="handleTask('${safeActivityId}', '${safeTaskId}')">
+                            <button class="btn btn-primary" onclick="handleTask()">
                                 Review & Approve
                             </button>
                             <button class="btn btn-secondary" onclick="viewTaskDetails('${safeActivityId}')">
@@ -1166,7 +1165,7 @@ const revenueChart = new Chart(ctx, {
     data: {
         labels: {{ chart_labels | tojson }},
         datasets: [{
-            label: 'Revenue',
+            label: 'Booked budget',
             data: {{ chart_data | tojson }},
             backgroundColor: 'rgba(59, 130, 246, 0.5)',
             borderColor: 'rgba(59, 130, 246, 1)',
@@ -1294,13 +1293,9 @@ async function quickRejectCreative(creativeId) {
 }
 
 // Handle human-in-the-loop tasks
-function handleTask(activityId, taskId) {
-    if (!taskId) {
-        alert('No task ID available');
-        return;
-    }
-    // Navigate to task approval page
-    window.location.href = `{{ request.script_root }}/tenant/{{ tenant.tenant_id }}/tasks/${taskId}/approve`;
+function handleTask() {
+    // The workflows page lists what awaits a decision: buys on its first tab, other steps under Tasks
+    window.location.href = `{{ request.script_root }}/tenant/{{ tenant.tenant_id }}/workflows`;
 }
 
 // View task details
