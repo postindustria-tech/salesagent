@@ -19,7 +19,7 @@ from src.core.database.database_session import get_db_session
 from src.core.database.models import Context
 from src.core.database.repositories import MediaBuyRepository
 from src.core.database.repositories.principal import PrincipalRepository
-from src.core.database.repositories.workflow import WorkflowRepository
+from src.core.database.repositories.workflow import AWAITING_APPROVAL_STATUSES, WorkflowRepository
 from src.core.tools.media_buy_create import ApprovalOutcome
 from src.core.webhooks.write_only import scrub_webhook_secrets
 
@@ -44,8 +44,8 @@ def list_workflows(tenant_id, **kwargs):
         workflow_repo = WorkflowRepository(db, tenant_id)
         all_steps = workflow_repo.get_all_steps()
 
-        # Separate pending approval steps for summary
-        pending_steps = [s for s in all_steps if s.status == "pending_approval"]
+        # Steps that await the seller's decision, in either spelling of that status
+        pending_steps = [s for s in all_steps if s.status in AWAITING_APPROVAL_STATUSES]
 
         # Get media buys for context
         media_buy_repo = MediaBuyRepository(db, tenant_id)

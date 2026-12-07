@@ -33,6 +33,7 @@ from tests.factories import (
     PrincipalFactory,
     ProductFactory,
     TenantFactory,
+    WorkflowStepFactory,
 )
 from tests.factories.principal import plaintext_token_for
 from tests.factories.request import UpdateMediaBuyRequestFactory
@@ -179,6 +180,30 @@ class TestWorkflowsList:
         review_page = response.data.decode()
         assert 'id="approveBtn"' in review_page, "the page shows no Approve button for the pending buy"
         assert f'name="step_id" value="{seeded.step_id}"' in review_page
+
+    def test_pending_tasks_counts_the_steps_that_await_approval(self, client, factory_session):
+        """A step awaits approval as ``requires_approval`` or ``pending_approval``; an ended step does not."""
+        seeded = seed_pending_buy(starts_in_days=7)  # its step reads ``requires_approval``
+        WorkflowStepFactory(context=None, context_id=seeded.context_id, status="pending_approval")
+        WorkflowStepFactory(context=None, context_id=seeded.context_id, status="completed")
+        _auth_session(client, seeded.tenant_id)
+
+        html = client.get(f"/tenant/{seeded.tenant_id}/workflows").data.decode()
+
+        counter = re.search(r">\s*(\d+)\s*</h3>\s*<p[^>]*>Pending Tasks</p>", html)
+        assert counter is not None, "the workflows page shows no Pending Tasks counter"
+        assert counter.group(1) == "2"
+
+    def test_the_media_buy_table_shows_the_name_the_buyer_sent(self, client, factory_session):
+        """A buy the buyer named is listed under that name, not under the generated order name."""
+        seeded = seed_pending_buy(starts_in_days=7, name="Spring launch")
+        _auth_session(client, seeded.tenant_id)
+
+        html = client.get(f"/tenant/{seeded.tenant_id}/workflows").data.decode()
+
+        row = re.search(rf'<tr id="{re.escape(seeded.media_buy_id)}".*?</tr>', html, re.DOTALL)
+        assert row is not None, "the workflows page shows no row for the buy"
+        assert "<td>Spring launch</td>" in row.group(0)
 
 
 class TestWorkflowApproval:
