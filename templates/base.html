@@ -76,6 +76,15 @@
             border-radius: 4px;
             font-size: 14px;
         }
+        /* A checkbox or radio button keeps its own size and stands before its label. With
+           the full row width from the rule above, it is drawn alone in the centre of a line
+           and its label moves to the next one. */
+        .form-group input[type="checkbox"], .form-group input[type="radio"] {
+            width: auto;
+            padding: 0;
+            margin-right: 0.5rem;
+            vertical-align: middle;
+        }
         .form-group textarea { min-height: 200px; font-family: monospace; }
         .alert {
             padding: 1rem;
