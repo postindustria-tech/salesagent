@@ -9,6 +9,7 @@ from sqlalchemy import select
 from src.admin.utils import (
     approve_media_buy_through_writer,
     approve_media_buy_update_through_writer,
+    flash_media_buy_created,
     reject_workflow_step_once,
     require_tenant_access,
 )
@@ -225,7 +226,7 @@ def approve_workflow_step(tenant_id, workflow_id, step_id):
                         return jsonify({"success": False, "error": approval.error_msg}), 500
 
                     logger.info(f"[APPROVAL] Media buy {media_buy_id} successfully created in adapter")
-                    flash("Workflow step approved and media buy created successfully", "success")
+                    flash_media_buy_created(approval, "Workflow step approved and media buy created successfully")
                 else:
                     logger.warning(
                         f"[APPROVAL] Media buy not executed: media_buy={media_buy is not None}, status={media_buy.status if media_buy else 'N/A'}"
