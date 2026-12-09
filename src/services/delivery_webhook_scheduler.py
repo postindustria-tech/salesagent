@@ -21,8 +21,10 @@ from src.core.database.database_session import get_db_session
 from src.core.database.models import PersistedMediaBuyStatus, WebhookDeliveryLog
 from src.core.database.models import PushNotificationConfig as DBPushNotificationConfig
 from src.core.database.repositories import MediaBuyRepository
+from src.core.database.repositories.delivery import DeliveryRepository
 from src.core.exceptions import AdCPSalesAgentError, AdCPValidationError
 from src.core.schemas import GetMediaBuyDeliveryResponse
+from src.core.tools._media_buy_transitions import flight_window
 from src.core.tools.media_buy_delivery import delivery_for_media_buy
 from src.core.utils import utc_flight_start
 from src.core.webhooks.delivery import SCHEDULER_SEQUENCE_TASK_TYPE, WebhookTaskContext
@@ -35,6 +37,37 @@ from src.core.webhooks.registration import (
 from src.services.protocol_webhook_service import get_protocol_webhook_service
 
 logger = logging.getLogger(__name__)
+
+
+#: How long after its flight a completed buy without a delivered final report stays due for
+#: one. It keeps a first run of this code from sending a final report for every buy that
+#: completed long before it. Ceilings: a buy whose final report fails for longer than this
+#: never gets one, and the batch still loads every completed buy to apply it.
+FINAL_REPORT_WINDOW = timedelta(days=7)
+
+
+def _reporting_is_over(media_buy: Any, session: Any) -> bool:
+    """Whether the batch sends this buy no more delivery reports.
+
+    AdCP L3/webhooks.mdx: "After the final fire, no further events fire against the
+    configured URLs." A buy whose final report was delivered is done, and so is a
+    completed buy whose flight ended more than ``FINAL_REPORT_WINDOW`` ago. The window is
+    asked first, so a buy that is long over costs no query.
+
+    Ceiling: "delivered" is read from the sender's log row. When that write fails, the
+    final report goes out again with each batch until the window closes.
+    """
+    if media_buy.status == PersistedMediaBuyStatus.COMPLETED:
+        window = flight_window(media_buy)
+        if window is not None and window[1] < datetime.now(UTC) - FINAL_REPORT_WINDOW:
+            return True
+    final_report = DeliveryRepository(session, media_buy.tenant_id).get_recent_successful_log(
+        media_buy.media_buy_id,
+        task_type="media_buy_delivery",
+        notification_type=NotificationType.final.value,
+        since=datetime.min.replace(tzinfo=UTC),
+    )
+    return final_report is not None
 
 
 class DeliveryWebhookScheduler:
@@ -94,14 +127,22 @@ class DeliveryWebhookScheduler:
                 await asyncio.sleep(self._sleep_interval_seconds)
 
     async def _send_reports(self) -> None:
-        """Send reports for all active media buys with configured webhooks."""
+        """Send reports for the media buys that are due one and have a webhook configured."""
         logger.info("Starting scheduled delivery report webhook batch")
 
         try:
             with get_db_session() as session:
-                # Find all active media buys (cross-tenant scheduler query)
+                # Find the media buys that may be due a report (cross-tenant scheduler query)
+                # A completed buy stays in the batch until its final report is out. AdCP
+                # L3/webhooks.mdx: "`final` delivery report fires after the buy reaches
+                # `completed`, `canceled`, or `rejected`." Only `completed` is covered here.
                 media_buys = MediaBuyRepository.get_all_by_statuses(
-                    session, {PersistedMediaBuyStatus.ACTIVE, PersistedMediaBuyStatus.APPROVED}
+                    session,
+                    {
+                        PersistedMediaBuyStatus.ACTIVE,
+                        PersistedMediaBuyStatus.APPROVED,
+                        PersistedMediaBuyStatus.COMPLETED,
+                    },
                 )
 
                 reports_sent = 0
@@ -114,6 +155,9 @@ class DeliveryWebhookScheduler:
                         reporting_webhook = raw_request.get("reporting_webhook")
 
                         if not reporting_webhook:
+                            continue
+
+                        if _reporting_is_over(media_buy, session):
                             continue
 
                         # Send delivery report
@@ -182,7 +226,8 @@ class DeliveryWebhookScheduler:
                     logger.warning(f"Cannot trigger report: No reporting_webhook configured for {media_buy_id}")
                     return False
 
-                # Force sending even if already sent today (for testing)
+                # Force sending even if already sent today (for testing). The manual
+                # trigger also sends for a buy whose final report is out.
                 return await self._send_report_for_media_buy(media_buy, reporting_webhook, session, force=True)
         except Exception as e:
             logger.error(f"Error manually triggering report for {media_buy_id}: {e}", exc_info=True)
@@ -349,14 +394,19 @@ class DeliveryWebhookScheduler:
             except Exception as e:
                 logger.warning(f"Could not get sequence number for media buy {media_buy.media_buy_id}: {e}")
 
-            # Calculate next_expected_at for daily frequency: start of next day (UTC)
-            next_day = datetime.now(UTC).date() + timedelta(days=1)
-            next_expected_at = utc_flight_start(next_day)
-
             # Set webhook-specific metadata directly on the response model
             # These fields are defined on the library's GetMediaBuyDeliveryResponse
-            delivery_response.notification_type = NotificationType.scheduled
-            delivery_response.next_expected_at = next_expected_at
+            #
+            # The delivery tool marks the report `final` when no more data will come for the
+            # buy. That is kept: get-media-buy-delivery-response.json has `final` for
+            # "campaign completed" and `next_expected_at` "only present ... when
+            # notification_type is not 'final'". Every other report is a scheduled one, with
+            # the next one due at the start of the next day (UTC), for the daily frequency.
+            if delivery_response.notification_type == NotificationType.final:
+                delivery_response.next_expected_at = None
+            else:
+                delivery_response.notification_type = NotificationType.scheduled
+                delivery_response.next_expected_at = utc_flight_start(datetime.now(UTC).date() + timedelta(days=1))
             delivery_response.partial_data = False  # TODO: Check for reporting_delayed status
             delivery_response.unavailable_count = 0  # TODO: Count reporting_delayed/failed deliveries
 

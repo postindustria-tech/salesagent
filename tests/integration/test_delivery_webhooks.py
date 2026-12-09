@@ -99,6 +99,8 @@ async def test_send_reports_with_media_buys(mock_db_session, scheduler):
         mock_media_buy_2,
         mock_media_buy_3,
     ]
+    # No final report is logged for any of them, so none is done with reporting.
+    mock_session.scalars.return_value.first.return_value = None
 
     # Mock the send_report_for_media_buy method
     with patch.object(scheduler, "_send_report_for_media_buy", new_callable=AsyncMock) as mock_send:
