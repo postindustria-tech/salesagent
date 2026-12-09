@@ -325,7 +325,7 @@ Target users based on local weather conditions for maximum relevance.</div>
             <div id="selected-ad-units" style="min-height: 60px; border: 1px solid #ddd; border-radius: 4px; padding: 0.5rem; background: #f9f9f9;">
                 <span style="color: #999;">No ad units selected</span>
             </div>
-            <textarea id="targeted_ad_unit_ids" name="targeted_ad_unit_ids" style="display: none;"></textarea>
+            <textarea id="targeted_ad_unit_ids" name="targeted_ad_unit_ids" style="display: none;">{{ ((product.implementation_config or {}).get('targeted_ad_unit_ids') or [])|join(',') if product else '' }}</textarea>
         </div>
 
         <div class="form-group">
@@ -339,7 +339,7 @@ Target users based on local weather conditions for maximum relevance.</div>
             <div id="selected-placements" style="min-height: 60px; border: 1px solid #ddd; border-radius: 4px; padding: 0.5rem; background: #f9f9f9;">
                 <span style="color: #999;">No placements selected</span>
             </div>
-            <textarea id="targeted_placement_ids" name="targeted_placement_ids" style="display: none;"></textarea>
+            <textarea id="targeted_placement_ids" name="targeted_placement_ids" style="display: none;">{{ ((product.implementation_config or {}).get('targeted_placement_ids') or [])|join(',') if product else '' }}</textarea>
         </div>
 
             <div class="form-group">
