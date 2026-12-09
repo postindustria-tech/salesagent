@@ -48,6 +48,7 @@ from src.core.domain_config import (
 from src.core.http_utils import safe_url
 from src.core.media_channels import media_channel_options
 from src.core.operator_errors import best_effort
+from src.core.version import get_build_commit, get_version
 
 logger = logging.getLogger(__name__)
 
@@ -349,6 +350,8 @@ def create_app(config=None, settings=None):
 
         # Inject support email (configurable via SUPPORT_EMAIL env var)
         context["support_email"] = get_support_email()
+        context["build_version"] = get_version()
+        context["build_commit"] = get_build_commit()
 
         # The product forms' channel picker iterates this, so it offers exactly the
         # MediaChannel enum (GH #1532).

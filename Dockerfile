@@ -151,6 +151,13 @@ ENV ADCP_HOST=0.0.0.0
 # Internal services (MCP:8080, Admin:8001, A2A:8091) are accessed via nginx
 EXPOSE 8000
 
+# The commit this image is built from: `docker build --build-arg BUILD_COMMIT=$(git rev-parse HEAD)`.
+# The app logs it at startup and shows it on /health and in the admin UI. Declared this late
+# so a new commit does not invalidate the layers above.
+ARG BUILD_COMMIT=""
+ENV BUILD_COMMIT=${BUILD_COMMIT}
+LABEL org.opencontainers.image.revision="${BUILD_COMMIT}"
+
 # Health check through nginx, so a dead proxy is unhealthy (nginx proxies /health to :8080).
 # A deployment that sets SKIP_NGINX defines its own healthcheck, as every compose file does.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \

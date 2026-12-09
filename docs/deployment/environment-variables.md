@@ -212,6 +212,7 @@ The SSO requirement varies based on deployment mode:
 |----------|---------|-------------|
 | `ENVIRONMENT` | `development` | `development` or `production` |
 | `PRODUCTION` | `false` | Set to `true` for production deployments |
+| `BUILD_COMMIT` | (empty) | The commit the image was built from. Set by the image build (`--build-arg BUILD_COMMIT=...`), not by the deployment. Logged at startup and shown on `/health` and in the admin UI footer; `unknown` when empty |
 | `FLY_APP_NAME` | unset | Set by Fly.io; its presence also marks the deployment as production |
 | `ADMIN_UI_URL` | `http://localhost:8001` | Public URL for the Admin UI (used in notifications) |
 
