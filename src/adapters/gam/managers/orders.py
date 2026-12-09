@@ -41,6 +41,19 @@ _PAUSED_STATUSES = frozenset({"PAUSED", "PAUSED_INVENTORY_RELEASED"})
 _RUNNING_STATUSES = frozenset({"READY", "DELIVERING", "DELIVERY_EXTENDED"})
 
 
+class OrderApprovalNotPermittedError(Exception):
+    """GAM refused to approve an order because the account's role may not approve orders.
+
+    Waiting does not change the answer, so ``approve_order`` does not retry it. The order
+    and its line items exist and stay a draft until a person with that right approves the
+    order in GAM, which is how a publisher that keeps approval to itself works.
+    """
+
+    def __init__(self, order_id: str) -> None:
+        super().__init__(f"GAM refused to approve order {order_id}: the account's role may not approve orders")
+        self.order_id = order_id
+
+
 def _is_gam_id(value: object) -> bool:
     """Whether a configured value is a GAM numeric id: ASCII digits, as a string or a number."""
     text = str(value)
@@ -315,6 +328,10 @@ class GAMOrdersManager:
 
         Returns:
             True if approval succeeded, False otherwise
+
+        Raises:
+            OrderApprovalNotPermittedError: GAM refused because the account's role may not
+                approve orders. A retry cannot succeed.
         """
         import time
 
@@ -367,6 +384,12 @@ class GAMOrdersManager:
                             f"GAM forecasting still not ready. Order remains in DRAFT status."
                         )
                         return False
+                elif "OrderActionError.PERMISSION_DENIED" in error_str:
+                    logger.warning(
+                        f"[APPROVAL] GAM refused to approve Order {order_id}: this account's role may not "
+                        f"approve orders. The order stays a draft until a person approves it in GAM."
+                    )
+                    raise OrderApprovalNotPermittedError(order_id) from e
                 else:
                     # Other errors - don't retry
                     logger.error(f"Failed to approve GAM Order {order_id}: {error_str}")
