@@ -44,6 +44,13 @@ _PAUSED_STATUSES = frozenset({"PAUSED", "PAUSED_INVENTORY_RELEASED"})
 # PENDING_APPROVAL, COMPLETED, DISAPPROVED and CANCELED are not paused and do not serve.
 _RUNNING_STATUSES = frozenset({"READY", "DELIVERING", "DELIVERY_EXTENDED"})
 
+
+def _is_gam_id(value: object) -> bool:
+    """Whether a configured value is a GAM numeric id: ASCII digits, as a string or a number."""
+    text = str(value)
+    return text.isascii() and text.isdigit()
+
+
 # Line item type constants for GAM automation
 GUARANTEED_LINE_ITEM_TYPES = {"STANDARD", "SPONSORSHIP"}
 NON_GUARANTEED_LINE_ITEM_TYPES = {"NETWORK", "BULK", "PRICE_PRIORITY", "HOUSE"}
@@ -841,8 +848,22 @@ class GAMOrdersManager:
             if impl_config.get("targeted_placement_ids"):
                 if "inventoryTargeting" not in line_item_targeting:
                     line_item_targeting["inventoryTargeting"] = {}
-                line_item_targeting["inventoryTargeting"]["targetedPlacements"] = [
-                    {"placementId": placement_id} for placement_id in impl_config["targeted_placement_ids"]
+                # GAM's InventoryTargeting takes placements as numbers in targetedPlacementIds. Any
+                # other field name is refused by the client library before the request is sent.
+                placement_ids = impl_config["targeted_placement_ids"]
+                invalid_placement_ids = (
+                    [placement_id for placement_id in placement_ids if not _is_gam_id(placement_id)]
+                    if isinstance(placement_ids, list)
+                    else [placement_ids]
+                )
+                if invalid_placement_ids:
+                    log(
+                        f"[red]Error: Product '{package.package_id}' has invalid placement IDs: "
+                        f"{invalid_placement_ids}. GAM requires a list of numeric placement IDs.[/red]"
+                    )
+                    raise AdCPConfigurationError()
+                line_item_targeting["inventoryTargeting"]["targetedPlacementIds"] = [
+                    int(placement_id) for placement_id in placement_ids
                 ]
 
             # Require inventory targeting - no fallback
