@@ -90,6 +90,18 @@ def _read_gam_custom_targeting(custom_targeting_keys: object) -> CustomTargeting
     return custom_targeting
 
 
+def _store_or_remove(config: dict, key: str, ids: list[str]) -> None:
+    """Store a non-empty id list under ``key``; remove the key for an empty one.
+
+    An empty list is not stored: the GAM adapter and the edit form both read a missing
+    key as "no targeting of this kind".
+    """
+    if ids:
+        config[key] = ids
+    else:
+        config.pop(key, None)
+
+
 def _format_to_dict(fmt: Format) -> dict:
     """Convert a Format object to a frontend-compatible dict.
 
@@ -1564,32 +1576,44 @@ def edit_product(tenant_id, product_id):
                     # Start with existing config to preserve fields not in the form
                     base_config = product.implementation_config.copy() if product.implementation_config else {}
 
-                    # Add ad unit/placement targeting if provided
-                    ad_unit_ids = form_data.get("targeted_ad_unit_ids", "").strip()
-                    if ad_unit_ids:
-                        # Parse comma-separated IDs
-                        id_list = [id.strip() for id in ad_unit_ids.split(",") if id.strip()]
-
-                        # Validate that all IDs are numeric (GAM requires numeric IDs)
-                        invalid_ids = [id for id in id_list if not id.isdigit()]
+                    # Ad unit and placement targeting. The form always submits both fields, so a
+                    # submitted empty field means the seller removed the last entry and the
+                    # stored list goes with it. A field that is not submitted keeps what is stored.
+                    for config_key, label in (
+                        ("targeted_ad_unit_ids", "ad unit"),
+                        ("targeted_placement_ids", "placement"),
+                    ):
+                        if config_key not in form_data:
+                            continue
+                        inventory_ids = [
+                            inventory_id.strip()
+                            for inventory_id in form_data[config_key].split(",")
+                            if inventory_id.strip()
+                        ]
+                        # GAM ids are numeric; a name or a typo is refused here, not at buy time.
+                        invalid_ids = [inventory_id for inventory_id in inventory_ids if not inventory_id.isdigit()]
                         if invalid_ids:
                             flash(
-                                f"Invalid ad unit IDs: {', '.join(invalid_ids)}. "
-                                f"Ad unit IDs must be numeric (e.g., '23312403859'). "
-                                f"Use 'Browse Ad Units' to select valid ad units.",
+                                f"Invalid {label} IDs: {', '.join(invalid_ids)}. "
+                                f"{label.capitalize()} IDs must be numeric (e.g., '23312403859'). "
+                                f"Use the inventory browser to select valid entries.",
                                 "error",
                             )
                             return redirect(
                                 url_for("products.edit_product", tenant_id=tenant_id, product_id=product_id)
                             )
+                        _store_or_remove(base_config, config_key, inventory_ids)
 
-                        base_config["targeted_ad_unit_ids"] = id_list
-
-                    placement_ids = form_data.get("targeted_placement_ids", "").strip()
-                    if placement_ids:
-                        base_config["targeted_placement_ids"] = [
-                            id.strip() for id in placement_ids.split(",") if id.strip()
-                        ]
+                    if not (
+                        base_config.get("targeted_ad_unit_ids")
+                        or base_config.get("targeted_placement_ids")
+                        or product.inventory_profile_id
+                    ):
+                        flash(
+                            "This product now targets no ad units and no placements. "
+                            "Buys on it fail until it has inventory again.",
+                            "warning",
+                        )
 
                     base_config["include_descendants"] = form_data.get("include_descendants") == "on"
 
@@ -2381,17 +2405,8 @@ def unassign_inventory_from_product(tenant_id, product_id, mapping_id):
                             placement_ids.append(inv.inventory_id)
 
                 # Update implementation_config
-                if ad_unit_ids:
-                    product.implementation_config["targeted_ad_unit_ids"] = ad_unit_ids
-                else:
-                    # Remove key if no ad units remain
-                    product.implementation_config.pop("targeted_ad_unit_ids", None)
-
-                if placement_ids:
-                    product.implementation_config["targeted_placement_ids"] = placement_ids
-                else:
-                    # Remove key if no placements remain
-                    product.implementation_config.pop("targeted_placement_ids", None)
+                _store_or_remove(product.implementation_config, "targeted_ad_unit_ids", ad_unit_ids)
+                _store_or_remove(product.implementation_config, "targeted_placement_ids", placement_ids)
 
                 # Mark as modified for SQLAlchemy
                 attributes.flag_modified(product, "implementation_config")
