@@ -24,6 +24,7 @@ from src.core.schemas import (
     Error,  # noqa: F401 - Required for MCP protocol error handling (regression test PR #332)
     Product,
 )
+from src.core.version import get_build_commit, get_version
 
 # Initialize Rich console
 console = Console()
@@ -73,6 +74,7 @@ def _background_schedulers_enabled() -> bool:
 @asynccontextmanager
 async def lifespan_context(app):
     """Handle application startup and shutdown."""
+    logger.info("Starting AdCP Sales Agent version %s, commit %s", get_version(), get_build_commit())
     schedulers_enabled = _background_schedulers_enabled()
     if not schedulers_enabled:
         # WARNING, not INFO: this is a test-only knob (see
