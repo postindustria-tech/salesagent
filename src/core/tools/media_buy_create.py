@@ -821,6 +821,9 @@ class ApprovalResult:
     revision: int | None = None
     confirmed_at: datetime | None = None
     error: AdCPSalesAgentError[Any] | None = None
+    #: The ad server holds the order as a draft that this seller's account may not
+    #: approve: a person approves it there. The buy is kept, and the seller must be told.
+    waits_for_ad_server_approval: bool = False
 
     @property
     def ok(self) -> bool:
@@ -1487,6 +1490,7 @@ def execute_approved_media_buy(
         # 1. GAM may still be processing inventory forecasts (NO_FORECAST_YET error)
         # 2. Creatives may have been uploaded after the initial approval attempt
         logger.info(log_safe(f"[APPROVAL] Attempting to approve order {order_id} in GAM"))
+        waits_for_approval_in_gam = False
         try:
             adapter = get_adapter(identity)
             if hasattr(adapter, "orders_manager") and adapter.orders_manager:
@@ -1499,7 +1503,6 @@ def execute_approved_media_buy(
                         for row in paused_uow.media_buys.get_packages(media_buy_id)
                         if (row.package_config or {}).get("paused") and (line_item_id := stored_line_item_id(row))
                     ]
-                waits_for_approval_in_gam = False
                 try:
                     approval_success = adapter.orders_manager.approve_order(order_id)
                 except OrderApprovalNotPermittedError:
@@ -1631,6 +1634,7 @@ def execute_approved_media_buy(
                 status=resolved,
                 revision=written.revision,
                 confirmed_at=written.confirmed_at,
+                waits_for_ad_server_approval=waits_for_approval_in_gam,
             )
 
     except AdCPPersistedStateError as e:

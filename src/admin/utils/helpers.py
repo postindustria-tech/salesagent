@@ -719,6 +719,25 @@ def execute_limited(db_session: Session, stmt: Select, limit: int) -> LimitedRes
     return LimitedResult(rows=rows, truncated=len(rows) >= limit)
 
 
+#: Shown to the seller when a buy is approved and its order stays a draft in the ad server.
+ORDER_WAITS_FOR_AD_SERVER_APPROVAL = (
+    "Media buy approved. Its order is a draft in the ad server, because the Sales Agent's ad server "
+    "account may not approve orders. Approve the order in the ad server. The buy does not deliver until you do."
+)
+
+
+def flash_media_buy_created(approval: ApprovalResult, message: str) -> None:
+    """Tell the user the approval created the order, unless the order still waits in the ad server.
+
+    For such an approval :func:`approve_media_buy_through_writer` has shown the warning, and a
+    success message next to it would say the opposite.
+    """
+    from flask import flash
+
+    if not approval.waits_for_ad_server_approval:
+        flash(message, "success")
+
+
 def approve_media_buy_through_writer(media_buy_id: str, tenant_id: str, *, approved_by: str) -> ApprovalResult:
     """Run an approval through the single post-adapter writer and report it to the user.
 
@@ -756,6 +775,8 @@ def approve_media_buy_through_writer(media_buy_id: str, tenant_id: str, *, appro
         described = describe_approval_error(approval.error)
         logger.error(log_safe(f"[APPROVAL] Adapter creation failed for {media_buy_id}: {described}"))
         flash(f"Media buy approved but adapter creation failed: {described}", "error")
+    elif approval.waits_for_ad_server_approval:
+        flash(ORDER_WAITS_FOR_AD_SERVER_APPROVAL, "warning")
 
     return approval
 

@@ -443,6 +443,7 @@ class TestExecuteApprovedWhenGamRefusesTheApproval:
         assert result.ok, f"the buy was failed: {result.error}"
         # The fixture's flight starts tomorrow.
         assert result.status == PersistedMediaBuyStatus.SCHEDULED
+        assert result.waits_for_ad_server_approval
         assert _order_actions(client_manager) == ["ApproveAndOverbookOrders"]
 
     def test_a_buy_with_a_paused_package_fails_and_its_order_is_archived(self, pending_media_buy_with_paused_package):
