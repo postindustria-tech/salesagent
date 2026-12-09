@@ -18,10 +18,13 @@ from src.core.database.database_session import get_db_session
 from src.core.database.models import (
     AdapterConfig,
     MediaBuy,
+    PersistedMediaBuyStatus,
     Principal,
     Product,
     Tenant,
 )
+from src.core.database.repositories.uow import MediaBuyUoW
+from src.core.webhooks.delivery import WebhookDeliveryOutcome
 from src.services.delivery_webhook_scheduler import DeliveryWebhookScheduler
 from tests.factories import PricingOptionFactory
 from tests.factories.principal import plaintext_token_for
@@ -430,3 +433,86 @@ async def test_scheduler_status_filter_includes_completed_campaigns(integration_
         )
         assert deliveries[0]["media_buy_id"] == media_buy_id
         assert deliveries[0]["status"] == "completed"
+
+
+#: The outbound POST of a delivery report: the one call here that leaves the seller.
+OUTBOUND_POST = "src.services.protocol_webhook_service.adeliver_webhook"
+
+DELIVERED = WebhookDeliveryOutcome(kind="delivered", attempts=1, http_status=200)
+
+
+def _set_stored_status(tenant_id: str, media_buy_id: str, status: PersistedMediaBuyStatus) -> None:
+    with MediaBuyUoW(tenant_id) as uow:
+        uow.media_buys.update_status(media_buy_id, status)
+
+
+@pytest.mark.requires_db
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_status", [PersistedMediaBuyStatus.ACTIVE, PersistedMediaBuyStatus.COMPLETED])
+async def test_a_buy_whose_flight_is_over_gets_one_final_report(integration_db, stored_status):
+    """AdCP L3/webhooks.mdx: "`final` delivery report fires after the buy reaches `completed`,
+    `canceled`, or `rejected`" and "After the final fire, no further events fire against the
+    configured URLs." get-media-buy-delivery-response.json: `next_expected_at` is "only
+    present in webhook deliveries when notification_type is not 'final'".
+
+    The stored status does not matter: the status scheduler may or may not have moved the
+    row to ``completed`` before this batch runs. Only the outbound POST is stubbed, so the
+    sender writes its own log row and the second batch reads that row.
+    """
+    tenant_id, principal_id = _create_test_tenant_and_principal()
+    yesterday = datetime.now(UTC).date() - timedelta(days=1)
+    media_buy_id = _create_basic_media_buy_with_webhook(
+        tenant_id, principal_id, start_date=yesterday - timedelta(days=14), end_date=yesterday
+    )
+    _set_stored_status(tenant_id, media_buy_id, stored_status)
+    scheduler = DeliveryWebhookScheduler()
+
+    with patch(OUTBOUND_POST, new_callable=AsyncMock, return_value=DELIVERED) as post:
+        await scheduler._send_reports()
+
+        assert post.await_count == 1
+        result = post.await_args.args[1]["result"]
+        assert result["notification_type"] == "final"
+        assert "next_expected_at" not in result
+
+        await scheduler._send_reports()
+
+        assert post.await_count == 1, "a second report was sent after the final one"
+
+
+@pytest.mark.requires_db
+@pytest.mark.asyncio
+async def test_a_final_report_that_was_not_delivered_is_sent_again(integration_db):
+    tenant_id, principal_id = _create_test_tenant_and_principal()
+    yesterday = datetime.now(UTC).date() - timedelta(days=1)
+    media_buy_id = _create_basic_media_buy_with_webhook(
+        tenant_id, principal_id, start_date=yesterday - timedelta(days=14), end_date=yesterday
+    )
+    _set_stored_status(tenant_id, media_buy_id, PersistedMediaBuyStatus.COMPLETED)
+    scheduler = DeliveryWebhookScheduler()
+    refused = WebhookDeliveryOutcome(kind="client_error", attempts=1, http_status=410)
+
+    with patch(OUTBOUND_POST, new_callable=AsyncMock, side_effect=[refused, DELIVERED]) as post:
+        await scheduler._send_reports()
+        await scheduler._send_reports()
+        await scheduler._send_reports()
+
+    assert post.await_count == 2
+
+
+@pytest.mark.requires_db
+@pytest.mark.asyncio
+async def test_a_buy_that_completed_long_ago_gets_no_late_final_report(integration_db):
+    """A first run of the final report must not notify buyers about buys that ended long before it."""
+    tenant_id, principal_id = _create_test_tenant_and_principal()
+    ended = datetime.now(UTC).date() - timedelta(days=30)
+    media_buy_id = _create_basic_media_buy_with_webhook(
+        tenant_id, principal_id, start_date=ended - timedelta(days=14), end_date=ended
+    )
+    _set_stored_status(tenant_id, media_buy_id, PersistedMediaBuyStatus.COMPLETED)
+    scheduler = DeliveryWebhookScheduler()
+
+    with patch(OUTBOUND_POST, new_callable=AsyncMock, return_value=DELIVERED) as post:
+        await scheduler._send_reports()
+
+    assert post.await_count == 0
