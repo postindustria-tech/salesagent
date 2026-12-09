@@ -144,6 +144,13 @@
             gap: 0.5rem;
             text-decoration: none;
         }
+
+        /* A text field with suggestions is not a dropdown. The browser draws an arrow on a
+           field with a datalist. The list shows only the options that match the value, so
+           on a filled field the arrow opens nothing. */
+        input[list]::-webkit-calendar-picker-indicator {
+            display: none !important;
+        }
     </style>
 </head>
 <body>
