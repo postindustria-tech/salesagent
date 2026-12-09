@@ -122,7 +122,7 @@ REF=main                                    # a release tag, or a branch carryin
 git clone "$REPO" src
 git -C src checkout "$REF"
 T=$(git -C src rev-parse --short=12 HEAD)
-docker build -t "salesagent:$T" src         # about 5 minutes
+docker build --build-arg BUILD_COMMIT="$(git -C src rev-parse HEAD)" -t "salesagent:$T" src   # about 5 minutes
 docker tag "salesagent:$T" salesagent:current
 ```
 

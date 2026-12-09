@@ -43,6 +43,7 @@ from src.core.config_loader import is_single_tenant_mode
 from src.core.domain_config import (
     get_session_cookie_domain,
 )
+from src.core.version import get_build_commit, get_version
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -275,6 +276,8 @@ def create_app(config=None, settings=None):
 
         # Inject support email (configurable via SUPPORT_EMAIL env var)
         context["support_email"] = get_support_email()
+        context["build_version"] = get_version()
+        context["build_commit"] = get_build_commit()
 
         # NO sales_agent_domain. Templates built per-tenant URLs as
         # `https://{{ tenant.subdomain }}.{{ sales_agent_domain }}/...`, which is the
