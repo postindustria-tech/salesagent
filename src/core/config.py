@@ -71,6 +71,9 @@ class RuntimeSettings(BaseSettings):
     support_email: str = "support@example.com"
     adcp_agent_url: str | None = None
     adcp_multi_tenant: bool = False
+    # The commit the image was built from. The image build sets it (BUILD_COMMIT build
+    # argument); a process started from a checkout leaves it empty.
+    build_commit: str = ""
     adcp_log_dir: Path = Path("logs")
     adcp_run_background_schedulers: bool = True
     flask_secret_key: str = Field(default_factory=lambda: secrets.token_hex(32))

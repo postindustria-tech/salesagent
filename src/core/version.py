@@ -37,3 +37,10 @@ def get_version() -> str:
         logger.debug("Failed to read version from pyproject.toml: %s", e)
 
     return "0.0.0"
+
+
+def get_build_commit() -> str:
+    """The commit the running image was built from, or ``unknown`` outside an image build."""
+    from src.core.config import get_settings
+
+    return get_settings().runtime.build_commit or "unknown"

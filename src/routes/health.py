@@ -17,6 +17,7 @@ from src.core.database.models import Tenant as ModelTenant
 from src.core.database.repositories.principal import PrincipalRepository
 from src.core.domain_routing import RoutingResult, is_served_host, route_landing_page
 from src.core.operator_errors import safe_error_message
+from src.core.version import get_build_commit, get_version
 from src.landing import generate_tenant_landing_page
 
 logger = logging.getLogger(__name__)
@@ -56,7 +57,9 @@ tls_ask_router = APIRouter()
 @router.get("/health")
 async def health(request: Request):
     """Health check endpoint."""
-    return JSONResponse({"status": "healthy", "service": "mcp"})
+    # The version and commit let a deploy check compare the running build with the one
+    # that was requested.
+    return JSONResponse({"status": "healthy", "service": "mcp", "version": get_version(), "commit": get_build_commit()})
 
 
 @tls_ask_router.get("/tls/ask", include_in_schema=False)

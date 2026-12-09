@@ -249,6 +249,11 @@
             }
         });
     </script>
+    {% if session.user %}
+    <footer style="text-align: center; color: #888; font-size: 12px; padding: 1rem 0;">
+        Sales Agent version {{ build_version }}, commit {{ build_commit }}
+    </footer>
+    {% endif %}
     <script src="{{ script_name }}/static/validation.js"></script>
     <script src="{{ script_name }}/static/js/admin_answer.js"></script>
     <!-- Bootstrap Bundle with Popper -->
