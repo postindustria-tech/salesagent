@@ -33,14 +33,14 @@ import pytest
 from src.adapters.base import AdapterCreateResult
 from src.core.database.database_session import get_db_session, get_engine
 from src.core.database.models import MediaPackage as DBMediaPackage
+from src.core.database.models import PersistedMediaBuyStatus
 from tests.helpers.gam_client import build_gam_adapter, gam_line_item, gam_tag_asset, stub_gam_client_manager
 from tests.helpers.media_buy_approval import run_approval
 
 pytestmark = [pytest.mark.integration, pytest.mark.requires_db]
 
 
-@pytest.fixture
-def pending_media_buy_with_package(integration_db):
+def _pending_media_buy_with_package(*, paused: bool):
     """Create a media buy in pending_approval status with a package using factories."""
     from sqlalchemy.orm import Session as SASession
 
@@ -116,6 +116,7 @@ def pending_media_buy_with_package(integration_db):
                         "product_id": "guaranteed_display",
                         "pricing_option_id": "cpm_usd_fixed",
                         "budget": 5000.0,
+                        **({"paused": True} if paused else {}),
                     }
                 ],
             },
@@ -130,6 +131,16 @@ def pending_media_buy_with_package(integration_db):
         for f in ALL_FACTORIES:
             f._meta.sqlalchemy_session = None
         session.close()
+
+
+@pytest.fixture
+def pending_media_buy_with_package(integration_db):
+    yield from _pending_media_buy_with_package(paused=False)
+
+
+@pytest.fixture
+def pending_media_buy_with_paused_package(integration_db):
+    yield from _pending_media_buy_with_package(paused=True)
 
 
 @pytest.fixture
@@ -395,6 +406,77 @@ class TestExecuteApprovedPlatformIdsEdgeCases:
             ).first()
             assert pkg is not None
             assert "platform_line_item_id" not in pkg.package_config
+
+
+def _order_actions(client_manager) -> list[str]:
+    calls = client_manager.get_client().GetService("OrderService").performOrderAction.call_args_list
+    return [call.args[0]["xsi_type"] for call in calls]
+
+
+class TestExecuteApprovedWhenGamRefusesTheApproval:
+    """A seller whose GAM role may not approve orders approves them by hand in GAM."""
+
+    def test_the_buy_is_kept_when_the_role_may_not_approve_orders(self, pending_media_buy_with_package):
+        """The adapter created the order; GAM then refuses the approval for lack of permission.
+
+        The buy is not failed: its order exists and waits for a person in GAM. Failing it
+        leaves an order in GAM that the seller no longer tracks (seen 2026-12-09).
+        """
+        from src.adapters.gam.managers.orders import GAMOrdersManager
+
+        media_buy_id = pending_media_buy_with_package["media_buy_id"]
+        tenant_id = pending_media_buy_with_package["tenant_id"]
+        client_manager = stub_gam_client_manager(order_approval_fault="OrderActionError.PERMISSION_DENIED")
+        adapter = MagicMock()
+        adapter.orders_manager = GAMOrdersManager(client_manager=client_manager)
+
+        with (
+            patch(
+                "src.core.tools.media_buy_create._execute_adapter_media_buy_creation",
+                return_value=AdapterCreateResult(media_buy_id="555", packages=[]),
+            ),
+            patch("src.core.tools.media_buy_create._validate_creatives_before_adapter_call"),
+            patch("src.core.tools.media_buy_create.get_adapter", return_value=adapter),
+        ):
+            result = run_approval(media_buy_id, tenant_id)
+
+        assert result.ok, f"the buy was failed: {result.error}"
+        # The fixture's flight starts tomorrow.
+        assert result.status == PersistedMediaBuyStatus.SCHEDULED
+        assert _order_actions(client_manager) == ["ApproveAndOverbookOrders"]
+
+    def test_a_buy_with_a_paused_package_fails_and_its_order_is_archived(self, pending_media_buy_with_paused_package):
+        """Nothing pauses the line item after a person approves the order in GAM.
+
+        media-buy/package-request.json: "Paused packages do not deliver impressions". Kept,
+        this buy would deliver once the order is approved by hand, so it fails instead.
+        """
+        from src.adapters.gam.managers.orders import GAMOrdersManager
+
+        fixture = pending_media_buy_with_paused_package
+        client_manager = stub_gam_client_manager(order_approval_fault="OrderActionError.PERMISSION_DENIED")
+        client = client_manager.get_client()
+        (order,) = client.GetService("OrderService").createOrders([{"name": "order"}])
+        (line_item,) = client.GetService("LineItemService").createLineItems([{"name": "li", "orderId": order["id"]}])
+        adapter = MagicMock()
+        adapter.orders_manager = GAMOrdersManager(client_manager=client_manager)
+
+        with (
+            patch(
+                "src.core.tools.media_buy_create._execute_adapter_media_buy_creation",
+                return_value=AdapterCreateResult(
+                    media_buy_id=str(order["id"]),
+                    packages=[],
+                    platform_line_item_ids={fixture["package_id"]: str(line_item["id"])},
+                ),
+            ),
+            patch("src.core.tools.media_buy_create._validate_creatives_before_adapter_call"),
+            patch("src.core.tools.media_buy_create.get_adapter", return_value=adapter),
+        ):
+            result = run_approval(fixture["media_buy_id"], fixture["tenant_id"])
+
+        assert not result.ok
+        assert _order_actions(client_manager) == ["ApproveAndOverbookOrders", "ArchiveOrders"]
 
 
 @pytest.fixture
