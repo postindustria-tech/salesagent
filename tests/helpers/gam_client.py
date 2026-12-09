@@ -170,6 +170,7 @@ def stub_gam_client(
     network_time_zone: str = STAND_IN_NETWORK_TIME_ZONE,
     network_fault: str | None = None,
     custom_targeting_values: dict[tuple[int, str], int] | None = None,
+    order_approval_fault: str | None = None,
 ) -> MagicMock:
     """An ``AdManagerClient`` stand-in: one recorded GAM network.
 
@@ -204,7 +205,10 @@ def stub_gam_client(
     * ``OrderService.performOrderAction`` answers ``numChanges: 1``, so the adapter's
       in-request approval takes its success branch (``approve_order``). An approval action
       (``ApproveOrders``, ``ApproveAndOverbookOrders``) sets ``status`` APPROVED on the order it
-      created whose ``id`` the statement binds (``orderId``).
+      created whose ``id`` the statement binds (``orderId``). Given ``order_approval_fault``,
+      an ``ApiError`` reason, an approval action refuses instead, raising ``gam_fault``:
+      ``"OrderActionError.PERMISSION_DENIED"`` is what GAM answers an account whose role may
+      not approve orders (observed 2026-12-09).
     * The ``create*`` methods in ``GAM_CREATE_METHODS`` answer each sent object with a copy
       carrying a fresh NUMERIC id, and keep that answer in ``client.created_objects``, keyed
       by ``(service, method)``: what the network holds after the scenario. The ids are
@@ -279,6 +283,8 @@ def stub_gam_client(
 
     def _order_action(action: Mapping[str, Any], statement: Mapping[str, Any], *_a: Any, **_k: Any) -> SoapObject:
         if action["xsi_type"] in ("ApproveOrders", "ApproveAndOverbookOrders"):
+            if order_approval_fault:
+                raise gam_fault(order_approval_fault)
             bound = _bound(statement)
             for order in created.get(("OrderService", "createOrders"), []):
                 if str(order["id"]) == bound.get("orderId"):
@@ -383,6 +389,7 @@ def stub_gam_client_manager(
     *,
     line_items: tuple[SoapObject, ...] | list[SoapObject] = (),
     custom_targeting_values: dict[tuple[int, str], int] | None = None,
+    order_approval_fault: str | None = None,
 ) -> MagicMock:
     """A ``GAMClientManager`` instance stand-in serving one ``stub_gam_client`` network.
 
@@ -390,7 +397,11 @@ def stub_gam_client_manager(
     ``GetService``, so both of the adapter's access paths reach the same per-service
     stand-ins.
     """
-    client = stub_gam_client(line_items=line_items, custom_targeting_values=custom_targeting_values)
+    client = stub_gam_client(
+        line_items=line_items,
+        custom_targeting_values=custom_targeting_values,
+        order_approval_fault=order_approval_fault,
+    )
     client_manager = MagicMock()
     client_manager.get_client.return_value = client
     client_manager.get_service.side_effect = client.GetService

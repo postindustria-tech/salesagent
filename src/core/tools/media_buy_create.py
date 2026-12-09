@@ -121,6 +121,7 @@ from enum import StrEnum
 from sqlalchemy.exc import SQLAlchemyError
 
 from src.adapters.base import AdapterCreateRequest, AdapterCreateResult
+from src.adapters.gam.managers.orders import OrderApprovalNotPermittedError
 from src.core.audit_logger import get_audit_logger
 from src.core.context_manager import get_context_manager
 from src.core.database.models import AdapterConfig, CurrencyLimit, MediaBuy, PersistedMediaBuyStatus, Tenant
@@ -820,6 +821,9 @@ class ApprovalResult:
     revision: int | None = None
     confirmed_at: datetime | None = None
     error: AdCPSalesAgentError[Any] | None = None
+    #: The ad server holds the order as a draft that this seller's account may not
+    #: approve: a person approves it there. The buy is kept, and the seller must be told.
+    waits_for_ad_server_approval: bool = False
 
     @property
     def ok(self) -> bool:
@@ -1486,6 +1490,7 @@ def execute_approved_media_buy(
         # 1. GAM may still be processing inventory forecasts (NO_FORECAST_YET error)
         # 2. Creatives may have been uploaded after the initial approval attempt
         logger.info(log_safe(f"[APPROVAL] Attempting to approve order {order_id} in GAM"))
+        waits_for_approval_in_gam = False
         try:
             adapter = get_adapter(identity)
             if hasattr(adapter, "orders_manager") and adapter.orders_manager:
@@ -1498,8 +1503,36 @@ def execute_approved_media_buy(
                         for row in paused_uow.media_buys.get_packages(media_buy_id)
                         if (row.package_config or {}).get("paused") and (line_item_id := stored_line_item_id(row))
                     ]
-                approval_success = adapter.orders_manager.approve_order(order_id)
-                if approval_success:
+                try:
+                    approval_success = adapter.orders_manager.approve_order(order_id)
+                except OrderApprovalNotPermittedError:
+                    approval_success, waits_for_approval_in_gam = False, True
+                if waits_for_approval_in_gam:
+                    # GAM takes a pause only on an approved order, and nothing applies one
+                    # after a person approves the order in GAM. A package created paused
+                    # would then deliver, so such a buy fails here and its order is archived.
+                    pause_failure = (
+                        adapter.orders_manager.pause_created_paused_or_archive(order_id, paused_line_item_ids)
+                        if paused_line_item_ids
+                        else None
+                    )
+                    if pause_failure:
+                        logger.error(log_safe(f"[APPROVAL] {pause_failure}"))
+                        return _mark_approval_failed(
+                            tenant_id,
+                            media_buy_id,
+                            AdCPAdapterError(details=AdapterFailureDetails(media_buy_id=media_buy_id)),
+                        )
+                    # The order and its line items exist; only the approval in GAM is left,
+                    # and it is a person's to give. The buy is kept: failing it here would
+                    # leave an order in GAM that the seller no longer tracks.
+                    logger.warning(
+                        log_safe(
+                            f"[APPROVAL] Order {order_id} of {media_buy_id} waits for approval in GAM: "
+                            f"this account's role may not approve orders"
+                        )
+                    )
+                elif approval_success:
                     logger.info(log_safe(f"[APPROVAL] Successfully approved GAM order {order_id}"))
                     # A paused package is paused in GAM here: this is the first moment GAM
                     # takes the pause (it refuses one on a draft order). Repeating a pause
@@ -1601,6 +1634,7 @@ def execute_approved_media_buy(
                 status=resolved,
                 revision=written.revision,
                 confirmed_at=written.confirmed_at,
+                waits_for_ad_server_approval=waits_for_approval_in_gam,
             )
 
     except AdCPPersistedStateError as e:

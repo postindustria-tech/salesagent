@@ -39,11 +39,12 @@ def discover_creative_formats_from_url(url):
     return []
 
 
-from flask import Blueprint, jsonify, redirect, render_template, request, url_for
+from flask import Blueprint, flash, jsonify, redirect, render_template, request, url_for
 
 from src.admin.form_validation import json_object_body
 from src.admin.utils import describe_approval_error, require_tenant_access
 from src.admin.utils.audit_decorator import log_admin_action
+from src.admin.utils.helpers import ORDER_WAITS_FOR_AD_SERVER_APPROVAL
 from src.core.database.repositories.uow import AdminCreativeUoW
 from src.core.operator_errors import StateConflict, best_effort, safe_error_message
 from src.core.tools.media_buy_create import execute_approved_media_buy, push_creative_to_existing_buy
@@ -661,6 +662,8 @@ def approve_creative(tenant_id, creative_id, **kwargs):
             logger.info(
                 f"[CREATIVE APPROVAL] Media buy {action['media_buy_id']} created in adapter -> {approval.status}"
             )
+            if approval.waits_for_ad_server_approval:
+                flash(ORDER_WAITS_FOR_AD_SERVER_APPROVAL, "warning")
         else:
             logger.error(
                 f"[CREATIVE APPROVAL] Adapter creation failed for {action['media_buy_id']}: "

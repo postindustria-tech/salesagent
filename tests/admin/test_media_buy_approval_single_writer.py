@@ -22,6 +22,7 @@ import pytest
 from sqlalchemy import select
 
 from src.admin.app import create_app
+from src.admin.utils.helpers import ORDER_WAITS_FOR_AD_SERVER_APPROVAL
 from src.core.database.models import Creative as CreativeModel
 from tests.helpers.media_buy_approval import (
     ADAPTER_BOUNDARY,
@@ -121,6 +122,41 @@ class TestOnePostAdapterWriter:
             f"confirmed_at is write-once — so the failure branch inherits a seller commitment that "
             f"was never made"
         )
+
+
+class TestSellerIsToldTheOrderWaitsInTheAdServer:
+    """A seller whose GAM role may not approve orders approves them by hand in GAM."""
+
+    def test_approval_warns_when_gam_refuses_to_approve_the_order(self, client, factory_session):
+        """The buy is kept, so nothing else on the page says the order is still a draft."""
+        from unittest.mock import MagicMock
+
+        from src.adapters.base import AdapterCreateResult
+        from src.adapters.gam.managers.orders import GAMOrdersManager
+        from tests.helpers.gam_client import stub_gam_client_manager
+
+        seeded = seed_pending_buy(starts_in_days=7)
+        login_as(client, tenant_id=seeded.tenant_id, email="approver@example.com")
+        adapter = MagicMock()
+        adapter.orders_manager = GAMOrdersManager(
+            client_manager=stub_gam_client_manager(order_approval_fault="OrderActionError.PERMISSION_DENIED")
+        )
+
+        with (
+            patch(ADAPTER_BOUNDARY, return_value=AdapterCreateResult(media_buy_id="555", packages=[])),
+            patch("src.core.tools.media_buy_create.get_adapter", return_value=adapter),
+        ):
+            response = client.post(
+                f"/tenant/{seeded.tenant_id}/media-buy/{seeded.media_buy_id}/approve",
+                data={"action": "approve", "step_id": seeded.step_id},
+            )
+        assert response.status_code in (200, 302), response.data
+
+        after = read_media_buy_state(seeded.tenant_id, seeded.media_buy_id, session=factory_session)
+        assert after.status == "scheduled"
+        with client.session_transaction() as flask_session:
+            flashes = flask_session.get("_flashes", [])
+        assert flashes == [("warning", ORDER_WAITS_FOR_AD_SERVER_APPROVAL)]
 
 
 class TestCreativeGateIsTenantScoped:

@@ -11,6 +11,7 @@ from sqlalchemy import select
 from src.admin.utils import (
     approve_media_buy_through_writer,
     approve_media_buy_update_through_writer,
+    flash_media_buy_created,
     reject_workflow_step_once,
     require_tenant_access,
 )
@@ -454,7 +455,7 @@ def approve_media_buy(tenant_id, media_buy_id, **kwargs):
                         create_media_buy_approved_result,
                     )
 
-                flash("Media buy approved and order created successfully", "success")
+                flash_media_buy_created(approval, "Media buy approved and order created successfully")
             else:
                 db_session.commit()
                 flash("Media buy approved successfully", "success")
