@@ -28,6 +28,7 @@ from src.core.database.models import (
 )
 from src.core.errors.details import EntityRefDetails
 from src.core.idempotency_canonical import canonical_request_hash
+from src.core.webhooks.registration import with_reporting_registration
 
 if TYPE_CHECKING:
     from adcp.types.domains.core.format_id import FormatReferenceStructuredObject as LibraryFormatId
@@ -240,6 +241,19 @@ class MediaBuyRepository:
                 )
             ).all()
         )
+
+    def product_ids(self, media_buy_id: str) -> list[str]:
+        """The distinct products a media buy in this tenant was bought on, in package order.
+
+        Read off the buy's package rows. A buy stored before package rows existed has
+        none, and its products are the ones its stored request names.
+        """
+        named = [(package.package_config or {}).get("product_id") for package in self.get_packages(media_buy_id)]
+        if not any(named):
+            media_buy = self.get_by_id(media_buy_id)
+            requested = ((media_buy.raw_request or {}).get("packages") or []) if media_buy else []
+            named = [package.get("product_id") for package in requested]
+        return list(dict.fromkeys(product_id for product_id in named if product_id))
 
     def buy_packages_of_creative(self, creative_id: str, principal_id: str) -> list[tuple[MediaBuy, MediaPackage]]:
         """Each package of the principal's own buys that the principal's creative is assigned to, with its buy."""
@@ -732,6 +746,24 @@ class MediaBuyRepository:
         # Same ordering rule as update_status: stamp (which reads attributes) before
         # the bump (which replaces one with a SQL expression).
         self._stamp_confirmation_if_needed(media_buy, seller_committed=seller_committed)
+        self._bump_revision(media_buy)
+        self._session.flush()
+        return media_buy
+
+    def store_reporting_webhook(self, media_buy_id: str, reporting_webhook: Any) -> MediaBuy | None:
+        """Replace the reporting webhook registration a media buy in this tenant stores.
+
+        *reporting_webhook* is the request's model, serialized here the way
+        ``create_from_request`` serializes the whole request, so the delivery report
+        scheduler reads one shape whichever tool registered the webhook. Bumps the
+        revision. Returns the MediaBuy, or None if it is not in this tenant.
+        """
+        media_buy = self.get_by_id(media_buy_id)
+        if media_buy is None:
+            return None
+        media_buy.raw_request = with_reporting_registration(
+            media_buy.raw_request, reporting_webhook.model_dump(mode="json", by_alias=True)
+        )
         self._bump_revision(media_buy)
         self._session.flush()
         return media_buy

@@ -37,6 +37,7 @@ from tests.factories import (
 )
 from tests.factories.principal import plaintext_token_for
 from tests.factories.request import UpdateMediaBuyRequestFactory
+from tests.factories.webhook import ReportingWebhookRequestFactory
 from tests.harness.gam import GAM_CLIENT_PATCH
 from tests.helpers.gam_client import gam_line_item, stub_gam_client
 from tests.helpers.media_buy_approval import (
@@ -594,6 +595,26 @@ class TestWorkflowDecisionOnMediaBuyUpdate:
     Nothing of ours is patched: the route, the update, both units of work and the Mock
     adapter run for real.
     """
+
+    def test_a_reporting_webhook_is_stored_when_the_seller_approves_and_not_before(self, client, factory_session):
+        """update-media-buy-request.json ``reporting_webhook``: "Updates the reporting
+        configuration for this media buy." A submitted update has applied nothing; the
+        approved one stores the registration the buyer sent, credential and correlation id
+        included.
+        """
+        seeded, buyer = _submit_pause_for_approval()
+        registration = ReportingWebhookRequestFactory.payload(url="https://buyer.example.com/after-approval")
+        submitted = _update_media_buy_impl(_update_of(seeded, reporting_webhook=registration), buyer)
+        assert submitted.status == "submitted"
+        buys = MediaBuyRepository(factory_session, seeded.tenant_id)
+        factory_session.expire_all()
+        assert "reporting_webhook" not in buys.get_by_id(seeded.media_buy_id).raw_request
+
+        execute_approved_media_buy_update(submitted.task_id, seeded.tenant_id, approved_by="admin@example.com")
+
+        factory_session.expire_all()
+        stored = buys.get_by_id(seeded.media_buy_id).raw_request["reporting_webhook"]
+        assert {field: stored[field] for field in registration} == registration
 
     def test_approving_a_submitted_pause_pauses_the_buy_and_completes_the_task(self, client, factory_session):
         seeded, buyer = _submit_pause_for_approval()
