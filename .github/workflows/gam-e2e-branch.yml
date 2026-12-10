@@ -1,0 +1,75 @@
+name: GAM e2e (branch run)
+
+# Temporary, for this branch only: runs the GAM pause and resume scenarios on e2e_rest
+# against the configured GAM test network. Not part of any pull request.
+
+on:
+  push:
+    branches: [ci/gam-e2e-pause-resume]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: gam-e2e-branch
+  cancel-in-progress: false
+
+env:
+  GEMINI_API_KEY: test_key_for_mocking
+  GOOGLE_CLIENT_ID: test_client_id
+  GOOGLE_CLIENT_SECRET: test_client_secret
+  SUPER_ADMIN_EMAILS: test@example.com
+  ENCRYPTION_KEY: MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=
+
+jobs:
+  gam-bdd-in-network:
+    name: GAM pause and resume scenarios (e2e_rest)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    timeout-minutes: 75
+    env:
+      GAM_SUITE_NETWORK_CODE: ${{ vars.GAM_SUITE_NETWORK_CODE }}
+      GAM_SUITE_ADVERTISER_ID: ${{ vars.GAM_SUITE_ADVERTISER_ID }}
+      GAM_SUITE_AD_UNIT_IDS: ${{ vars.GAM_SUITE_AD_UNIT_IDS }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/_free-runner-disk
+      - uses: ./.github/actions/_setup-env
+      - name: Run the GAM pause and resume scenarios in-network
+        env:
+          DOCKER_BUILDKIT: 1
+          COMPOSE_DOCKER_CLI_BUILD: 1
+          CREATIVE_AGENT_GHCR_IMAGE: ghcr.io/${{ github.repository }}/adcp-creative-agent
+          RUN_ALL_SKIP_AUDIT: 1
+          GAM_SERVICE_ACCOUNT_JSON: ${{ secrets.GAM_SERVICE_ACCOUNT_JSON }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GAM_SERVICE_ACCOUNT_JSON}" ]; then
+            echo "::error::GAM_SERVICE_ACCOUNT_JSON is not configured for this repository."
+            exit 1
+          fi
+          ./run_all_tests.sh bdd_e2e -- \
+            -k "e2e_rest and (test_local_gam_pause_resume or test_local_gam_package_created_paused or test_uc003_paused_buy)" \
+            --junitxml=test-results/gam-e2e-branch-junit.xml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: gam-e2e-branch-results
+          path: |
+            test-results/innet_*/
+            test-results/gam-e2e-branch-junit.xml
+          include-hidden-files: true
+          if-no-files-found: warn
+      - name: Cleanup Docker services
+        if: always()
+        run: docker compose -f docker-compose.e2e.yml down -v 2>/dev/null || true
