@@ -563,6 +563,20 @@ def reporting_stream_id_missing(document: Mapping[str, Any]) -> bool:
 _STASHED_REPORTING_WEBHOOK = "reporting_webhook"
 
 
+def with_reporting_registration(
+    raw_request: Mapping[str, Any] | None, registration: Mapping[str, Any]
+) -> dict[str, Any]:
+    """*raw_request* with *registration* as the media buy's reporting webhook.
+
+    The write side of the stash :func:`suppressed_reporting_stream` and the delivery
+    report scheduler read: ``update_media_buy`` replaces the registration of a booked buy
+    (update-media-buy-request.json ``reporting_webhook``: "Updates the reporting
+    configuration for this media buy"). A new document is returned, because a JSON column
+    records a change only when its value is replaced.
+    """
+    return {**(raw_request or {}), _STASHED_REPORTING_WEBHOOK: dict(registration)}
+
+
 def suppressed_reporting_stream(raw_request: Mapping[str, Any] | None) -> bool:
     """Does this media buy's stored request register a reporting stream with no id?
 

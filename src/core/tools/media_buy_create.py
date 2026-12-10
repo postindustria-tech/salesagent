@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 from adcp.types import GeneratedTaskStatus as AdcpTaskStatus
 from adcp.types.domains.core.format_id import FormatReferenceStructuredObject as LibraryFormatId
 from adcp.types.domains.core.package_format_snapshot import PackageFormatSnapshot as LibraryPackageFormatSnapshot
+from adcp.types.domains.core.reporting_webhook import ReportingWebhook
 from adcp.types.legacy import LegacyPackageRequest as AdcpPackageRequest
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from rich.console import Console
@@ -212,15 +213,39 @@ def _advertised_reporting_frequencies(products: Sequence[Any]) -> set[str]:
     place.
 
     An empty product list yields the empty set, so a buy naming no resolvable product
-    refuses every cadence -- but that case is already refused upstream by the
-    missing-product check, which runs first precisely so this cannot be the error a buyer
-    sees.
+    refuses every cadence. On ``create_media_buy`` that case is already refused upstream by
+    the missing-product check, which runs first precisely so this cannot be the error a
+    buyer sees. On ``update_media_buy`` it is the answer for a stored buy none of whose
+    products exists any more.
     """
     per_product = [
         {str(f) for f in _served_reporting_capability(product, "available_reporting_frequencies")}
         for product in products
     ]
     return set.intersection(*per_product) if per_product else set()
+
+
+def refuse_unadvertised_reporting_cadence(reporting_webhook: ReportingWebhook | None, products: Sequence[Any]) -> None:
+    """Refuse a ``reporting_webhook`` whose cadence not every one of *products* advertises.
+
+    The one check for both tools that register a reporting webhook: ``create_media_buy``
+    with the products its packages name, ``update_media_buy`` with the products of the
+    buy's stored packages. The call site in ``create_media_buy`` says why this is a refusal
+    and why its code is UNSUPPORTED_FEATURE.
+    """
+    if reporting_webhook is None:
+        return
+    requested_cadence = reporting_webhook.reporting_frequency.value
+    advertised = _advertised_reporting_frequencies(products)
+    if requested_cadence not in advertised:
+        raise AdCPCapabilityNotSupportedError(
+            details=CapabilityRefusalDetails(
+                capability="reporting_frequency",
+                rejected_value=requested_cadence,
+                accepted_values=sorted(advertised),
+            ),
+            field="reporting_webhook.reporting_frequency",
+        )
 
 
 def _served_reporting_capability(product: Any, name: str) -> list[Any]:
@@ -2727,25 +2752,14 @@ async def _create_media_buy_impl(
             # value; the seller rejects on private state" -- and names POLICY_VIOLATION or
             # UNSUPPORTED_FEATURE instead. The refusal is a capability gap, so
             # ``accepted_values`` names what this buy's products do advertise.
-            if req.reporting_webhook is not None:
-                requested_cadence = getattr(req.reporting_webhook, "reporting_frequency", None)
-                if requested_cadence is not None:
-                    advertised = _advertised_reporting_frequencies(
-                        [
-                            product_map[package.product_id]
-                            for package in (req.packages or [])
-                            if package.product_id in product_map
-                        ]
-                    )
-                    if str(requested_cadence) not in advertised:
-                        raise AdCPCapabilityNotSupportedError(
-                            details=CapabilityRefusalDetails(
-                                capability="reporting_frequency",
-                                rejected_value=str(requested_cadence),
-                                accepted_values=sorted(advertised),
-                            ),
-                            field="reporting_webhook.reporting_frequency",
-                        )
+            refuse_unadvertised_reporting_cadence(
+                req.reporting_webhook,
+                [
+                    product_map[package.product_id]
+                    for package in (req.packages or [])
+                    if package.product_id in product_map
+                ],
+            )
 
             for index, package in enumerate(req.packages or []):
                 if package.product_id in product_map:

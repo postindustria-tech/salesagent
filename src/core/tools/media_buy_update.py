@@ -98,6 +98,7 @@ from src.core.tools.financial_validation import (
     validate_max_daily_package_spend,
     validate_min_package_budget,
 )
+from src.core.tools.media_buy_create import refuse_unadvertised_reporting_cadence
 from src.core.utils import utc_flight_start
 from src.core.validation_helpers import (
     package_field_path,
@@ -1213,6 +1214,21 @@ def _update_media_buy(
                         property_targeting_violations.append(violation)
                 raise_if_property_targeting_violations(property_targeting_violations)
 
+            # core/reporting-webhook.json reporting_frequency: "Must be supported by all
+            # products in the media buy." The refusal create makes, against the products of
+            # the buy's stored packages, and before the approval gate so that a request the
+            # seller could never apply is not queued for a person to approve.
+            if req.reporting_webhook is not None:
+                assert uow.products is not None
+                refuse_unadvertised_reporting_cadence(
+                    req.reporting_webhook,
+                    [
+                        product
+                        for product_id in uow.media_buys.product_ids(req.media_buy_id)
+                        if (product := uow.products.get_by_id(product_id)) is not None
+                    ],
+                )
+
             # Check if manual approval is required
             manual_approval_required = adapter.manual_approval_required
             manual_approval_operations = adapter.manual_approval_operations
@@ -1908,6 +1924,13 @@ def _update_media_buy(
             # response returns the stored value either way.
             if req.name is not None:
                 uow.media_buys.update_fields(req.media_buy_id, name=req.name)
+
+            # update-media-buy-request.json reporting_webhook: "Updates the reporting
+            # configuration for this media buy." The delivery report scheduler sends to the
+            # registration the buy stores, so the request's one replaces it. The URL and the
+            # cadence were checked above, before any write to the buy.
+            if req.reporting_webhook is not None:
+                uow.media_buys.store_reporting_webhook(req.media_buy_id, req.reporting_webhook)
 
             # After every write above, so the coverage and the flight window it reads are
             # this update's result, and before the response reads the status back.

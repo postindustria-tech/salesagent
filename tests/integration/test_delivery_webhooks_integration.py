@@ -6,6 +6,7 @@ These tests:
 - Mock only the GAM reporting layer (get_media_buy_delivery + freshness) and outbound HTTP
 """
 
+import uuid
 from datetime import UTC, datetime, time, timedelta
 from unittest.mock import AsyncMock, patch
 
@@ -18,16 +19,23 @@ from src.core.database.database_session import get_db_session
 from src.core.database.models import (
     AdapterConfig,
     MediaBuy,
+    MediaPackage,
     PersistedMediaBuyStatus,
     Principal,
     Product,
     Tenant,
 )
 from src.core.database.repositories.uow import MediaBuyUoW
+from src.core.exceptions import AdCPCapabilityNotSupportedError
+from src.core.resolved_identity import AccountIdentity
+from src.core.schemas import UpdateMediaBuyRequest
+from src.core.schemas.account import Account
+from src.core.tools.media_buy_update import _update_media_buy_impl
 from src.core.webhooks.delivery import WebhookDeliveryOutcome
 from src.services.delivery_webhook_scheduler import DeliveryWebhookScheduler
 from tests.factories import PricingOptionFactory
-from tests.factories.principal import plaintext_token_for
+from tests.factories.media_buy import package_config_for
+from tests.factories.principal import PrincipalFactory, plaintext_token_for
 from tests.factories.webhook import ReportingWebhookRequestFactory
 from tests.utils.database_helpers import vhost_for
 
@@ -74,8 +82,13 @@ def _create_basic_media_buy_with_webhook(
     principal_id: str,
     start_date=None,
     end_date=None,
+    registered: bool = True,
+    with_package_row: bool = False,
 ) -> str:
     """Create a minimal tenant/principal/media_buy with a daily reporting_webhook.
+
+    ``registered=False`` books the buy with no reporting webhook. ``with_package_row`` (set
+    with it) stores the buy's package as a row too, as a buy booked today has it.
 
     Returns:
         (tenant_id, principal_id, media_buy_id)
@@ -156,6 +169,18 @@ def _create_basic_media_buy_with_webhook(
         session.add(product)
         session.add(pricing_option)
         session.add(media_buy)
+        if not registered:
+            del media_buy.raw_request["reporting_webhook"]
+        if with_package_row or not registered:
+            session.add(
+                MediaPackage(
+                    media_buy_id=media_buy_id,
+                    package_id="pkg_integration",
+                    # The stored form of the request package above, priced the way the
+                    # delivery report needs it.
+                    package_config=package_config_for(media_buy.raw_request["packages"][0], option=pricing_option),
+                )
+            )
         session.commit()
 
     return media_buy_id
@@ -516,3 +541,105 @@ async def test_a_buy_that_completed_long_ago_gets_no_late_final_report(integrati
         await scheduler._send_reports()
 
     assert post.await_count == 0
+
+
+def _buyer_identity(tenant_id: str, principal_id: str) -> AccountIdentity:
+    """The caller ``_update_media_buy_impl`` takes: the buy's owner, with the account inside."""
+    return PrincipalFactory.make_account_identity(
+        PrincipalFactory.make_identity(principal_id=principal_id, tenant_id=tenant_id, tenant={"tenant_id": tenant_id}),
+        Account(account_id="acct_test", name="Test Account", status="active"),
+    )
+
+
+def _register_reporting_webhook(tenant_id: str, principal_id: str, media_buy_id: str, **webhook: str) -> None:
+    """Send ``update_media_buy`` with a ``reporting_webhook`` and nothing else."""
+    _update_media_buy_impl(
+        req=UpdateMediaBuyRequest(
+            account={"account_id": "acct_test"},
+            idempotency_key=f"register-{uuid.uuid4().hex}",
+            media_buy_id=media_buy_id,
+            reporting_webhook=ReportingWebhookRequestFactory.payload(**webhook),
+        ),
+        identity=_buyer_identity(tenant_id, principal_id),
+    )
+
+
+@pytest.mark.requires_db
+@pytest.mark.asyncio
+async def test_a_reporting_webhook_registered_by_update_gets_reports(integration_db):
+    """update-media-buy-request.json ``reporting_webhook``: "Updates the reporting
+    configuration for this media buy." A buy booked without one gets reports at the address
+    a later update registers.
+
+    Only the outbound POST is stubbed, so the update stores the registration and the
+    scheduler reads it back.
+    """
+    tenant_id, principal_id = _create_test_tenant_and_principal()
+    media_buy_id = _create_basic_media_buy_with_webhook(tenant_id, principal_id, registered=False)
+    scheduler = DeliveryWebhookScheduler()
+
+    with patch(OUTBOUND_POST, new_callable=AsyncMock, return_value=DELIVERED) as post:
+        await scheduler._send_reports()
+        assert post.await_count == 0, "a buy with no reporting webhook got a report"
+
+        _register_reporting_webhook(
+            tenant_id, principal_id, media_buy_id, url="https://buyer.example.com/registered-by-update"
+        )
+        await scheduler._send_reports()
+
+        assert post.await_count == 1
+        assert post.await_args.args[0] == "https://buyer.example.com/registered-by-update"
+
+
+@pytest.mark.requires_db
+def test_an_update_refuses_a_reporting_cadence_the_product_does_not_offer(integration_db):
+    """core/reporting-webhook.json ``reporting_frequency``: "Must be supported by all
+    products in the media buy." The same refusal create_media_buy makes, and nothing is
+    stored.
+    """
+    tenant_id, principal_id = _create_test_tenant_and_principal()
+    media_buy_id = _create_basic_media_buy_with_webhook(tenant_id, principal_id, registered=False)
+
+    with pytest.raises(AdCPCapabilityNotSupportedError) as refusal:
+        _register_reporting_webhook(tenant_id, principal_id, media_buy_id, reporting_frequency="monthly")
+
+    assert refusal.value.error_code == "UNSUPPORTED_FEATURE"
+    assert refusal.value.field == "reporting_webhook.reporting_frequency"
+    assert (refusal.value.details.rejected_value, refusal.value.details.accepted_values) == ("monthly", ["daily"])
+    with MediaBuyUoW(tenant_id) as uow:
+        assert "reporting_webhook" not in uow.media_buys.get_by_id_or_raise(media_buy_id).raw_request
+
+
+@pytest.mark.requires_db
+@pytest.mark.asyncio
+async def test_an_update_replaces_the_reporting_webhook_a_buy_was_booked_with(integration_db):
+    """The registration the update sends replaces the stored one whole, and the rest of the
+    stored request stays. Reports go to the new address only.
+    """
+    tenant_id, principal_id = _create_test_tenant_and_principal()
+    media_buy_id = _create_basic_media_buy_with_webhook(tenant_id, principal_id, with_package_row=True)
+
+    _register_reporting_webhook(tenant_id, principal_id, media_buy_id, url="https://buyer.example.com/replacement")
+
+    with MediaBuyUoW(tenant_id) as uow:
+        stored = uow.media_buys.get_by_id_or_raise(media_buy_id).raw_request
+        assert stored["reporting_webhook"]["url"] == "https://buyer.example.com/replacement"
+        assert [package["package_id"] for package in stored["packages"]] == ["pkg_integration"]
+    with patch(OUTBOUND_POST, new_callable=AsyncMock, return_value=DELIVERED) as post:
+        await DeliveryWebhookScheduler()._send_reports()
+    assert [call.args[0] for call in post.await_args_list] == ["https://buyer.example.com/replacement"]
+
+
+@pytest.mark.requires_db
+def test_an_update_reads_the_products_of_a_buy_that_has_no_package_rows(integration_db):
+    """A buy stored before package rows existed names its products in its stored request.
+    The cadence is checked against those, so a cadence the product offers is accepted.
+    """
+    tenant_id, principal_id = _create_test_tenant_and_principal()
+    media_buy_id = _create_basic_media_buy_with_webhook(tenant_id, principal_id)
+
+    _register_reporting_webhook(tenant_id, principal_id, media_buy_id, url="https://buyer.example.com/no-rows")
+
+    with MediaBuyUoW(tenant_id) as uow:
+        stored = uow.media_buys.get_by_id_or_raise(media_buy_id).raw_request
+        assert stored["reporting_webhook"]["url"] == "https://buyer.example.com/no-rows"
