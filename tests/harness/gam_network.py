@@ -284,7 +284,13 @@ class ConfiguredGamNetwork:
         return str(order["id"]), booked
 
     def _booked_creative(self, size: tuple[int, int]) -> str:
-        """An image creative of the configured advertiser at *size*, made for a booked line item."""
+        """An image creative of the configured advertiser at *size*, made for a booked line item.
+
+        It clicks through to a page on a registered domain. A test network refused this
+        creative when it clicked through to its own image address on ``example.com``
+        (``InvalidUrlError.INVALID_FORMAT @ destinationUrl``, 2026-12-10); the fault named the
+        click-through only.
+        """
         width, height = size
         image_url = f"https://creative.example.com/{self.prefix}/{width}x{height}.png"
         (creative,) = self._service("CreativeService").createCreatives(
@@ -295,7 +301,7 @@ class ConfiguredGamNetwork:
                     "advertiserId": self.network.advertiser_id,
                     "size": {"width": width, "height": height, "isAspectRatio": False},
                     "imageUrl": image_url,
-                    "destinationUrl": image_url,
+                    "destinationUrl": "https://prebid.org/landing",
                 }
             ]
         )
