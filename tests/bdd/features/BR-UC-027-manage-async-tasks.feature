@@ -198,13 +198,15 @@ Feature: BR-UC-027 Manage Async Tasks
     # POST-S3: Task is now failed
     # POST-S5: Audit captures status transition
 
-  @T-UC-027-ext-b-requires-approval @extension @ext-b @complete-task @happy-path @post-s3
-  Scenario: Complete task -- mark requires_approval task as completed
+  @T-UC-027-ext-b-requires-approval @extension @ext-b @complete-task @error
+  Scenario: Complete task -- a task that waits for the seller's approval is refused
     Given the tenant has a task "task_ra_001" in status "requires_approval"
     When the Buyer Agent invokes complete_task with task_id "task_ra_001" and status "completed"
-    Then the response confirms task_id "task_ra_001" with status "completed"
-    And the response includes completed_at timestamp
-    # POST-S3: Approval workflow resolved
+    Then the operation should fail
+    And the error code should be "PERMISSION_DENIED"
+    And the task "task_ra_001" stays in status "requires_approval"
+    # The seller decides this task. The admin approval routes act only on a task that still
+    # waits, so a buyer that closed it would make its own media buy unapprovable.
 
   @T-UC-027-ext-b-default-status @extension @ext-b @complete-task @happy-path @post-s3
   Scenario: Complete task -- status omitted defaults to completed
@@ -278,7 +280,7 @@ Feature: BR-UC-027 Manage Async Tasks
     Then the operation should fail with error code "INVALID_STATE"
     And the error code should be "INVALID_STATE"
     And the error should include "suggestion" field
-    And the suggestion should contain "pending, in_progress, or requires_approval"
+    And the suggestion should contain "pending or in_progress"
     And the request context is echoed in the response
     # POST-F1: System state unchanged
     # POST-F2: Buyer knows task is already terminal
@@ -292,7 +294,7 @@ Feature: BR-UC-027 Manage Async Tasks
     Then the operation should fail with error code "INVALID_STATE"
     And the error code should be "INVALID_STATE"
     And the error should include "suggestion" field
-    And the suggestion should contain "pending, in_progress, or requires_approval"
+    And the suggestion should contain "pending or in_progress"
     # POST-F1: System state unchanged
     # POST-F2: Buyer knows task is already terminal
 
@@ -381,7 +383,7 @@ Feature: BR-UC-027 Manage Async Tasks
       | partition                | task_state          | outcome                                                              |
       | pending_task             | pending             | the task transitions to completed                                    |
       | in_progress_task         | in_progress         | the task transitions to completed                                    |
-      | requires_approval_task   | requires_approval   | the task transitions to completed                                    |
+      | requires_approval_task   | requires_approval   | the operation fails with error code "PERMISSION_DENIED"              |
 
     Examples: Invalid partitions (terminal states and not found)
       | partition                | task_state     | outcome                                                                                       |
@@ -496,7 +498,7 @@ Feature: BR-UC-027 Manage Async Tasks
       | boundary_point                      | setup                                                         | outcome                                                                                  |
       | task in pending state               | the tenant has a task "task_bnd_001" in status "pending"      | the task transitions to completed                                                        |
       | task in in_progress state           | the tenant has a task "task_bnd_001" in status "in_progress"  | the task transitions to completed                                                        |
-      | task in requires_approval state     | the tenant has a task "task_bnd_001" in status "requires_approval" | the task transitions to completed                                                   |
+      | task in requires_approval state     | the tenant has a task "task_bnd_001" in status "requires_approval" | the operation fails with "PERMISSION_DENIED"                                                  |
       | task in completed state             | the tenant has a task "task_bnd_001" in status "completed"    | the operation fails with "INVALID_STATE" and suggestion about completable states  |
       | task in failed state                | the tenant has a task "task_bnd_001" in status "failed"       | the operation fails with "INVALID_STATE" and suggestion about completable states  |
       | task_id does not exist              | the tenant has no task with id "task_bnd_001"                 | the operation fails with "REFERENCE_NOT_FOUND" and suggestion to verify task_id               |
@@ -580,7 +582,7 @@ Feature: BR-UC-027 Manage Async Tasks
 
   @T-UC-027-inv-203-1-holds @invariant @BR-RULE-203
   Scenario: BR-RULE-203 INV-1 holds -- completable task transitions to terminal state
-    Given the tenant has a task "task_inv1_001" in status "requires_approval"
+    Given the tenant has a task "task_inv1_001" in status "pending"
     When the Buyer Agent invokes complete_task with task_id "task_inv1_001" and status "completed"
     Then the task transitions to status "completed"
     And the completed_at timestamp is set to current UTC time
@@ -594,7 +596,7 @@ Feature: BR-UC-027 Manage Async Tasks
     Then the operation should fail with error code "INVALID_STATE"
     And the error code should be "INVALID_STATE"
     And the error should include "suggestion" field
-    And the suggestion should contain "pending, in_progress, or requires_approval"
+    And the suggestion should contain "pending or in_progress"
     # INV-2: Terminal state rejects completion
     # @source repo=adcp ref=v3.2.7 path=static/schemas/source/core/tasks-list-request.json
 
@@ -757,7 +759,7 @@ Feature: BR-UC-027 Manage Async Tasks
 
   @T-UC-027-inv-207-4-holds @invariant @BR-RULE-207
   Scenario: BR-RULE-207 INV-4 holds -- unknown principal uses fallback
-    Given the tenant has a task "task_aud_inv4" in status "requires_approval"
+    Given the tenant has a task "task_aud_inv4" in status "pending"
     And the principal identity cannot be resolved
     When the Buyer Agent invokes complete_task with task_id "task_aud_inv4" and status "completed"
     Then the audit entry records principal_id as "unknown"

@@ -83,7 +83,7 @@ class _CompleteTaskEnv(TaskManagementEnv):
     MCP_TOOL = "complete_task"
 
 
-def _seed(env, tenant_id: str, principal_id: str) -> str:
+def _seed(env, tenant_id: str, principal_id: str, status: str = "pending") -> str:
     """Seed a task owned by *principal_id*, and both principals if not already there.
 
     IDEMPOTENT on the tenant and principals, because a test that seeds a task for each of
@@ -116,7 +116,9 @@ def _seed(env, tenant_id: str, principal_id: str) -> str:
         persistent_context=context,
         step_type="tool_call",
         owner="principal",
-        status="requires_approval",
+        # By default a step its owner can complete: the positive control completes it. A
+        # step that awaits approval is refused to its owner.
+        status=status,
         tool_name="create_media_buy",
         request_data={"secret_brief": "the other buyer's brief"},
     )
@@ -377,3 +379,31 @@ class TestTaskIsScopedToItsPrincipal:
         assert "history" not in unasked.payload, (
             f"the opening request shipped on a poll that did not ask for history: {unasked.payload!r}"
         )
+
+
+class TestSellerApprovalStepIsNotTheBuyersToClose:
+    """The owner of a step that waits for the seller's approval cannot close it.
+
+    Against the real repository and a real row: the step must still wait afterwards, because
+    the seller's Approve button and approve route exist only while it does.
+    """
+
+    @pytest.mark.parametrize("awaiting_status", ["requires_approval", "pending_approval"])
+    @pytest.mark.parametrize("requested_status", ["completed", "failed"])
+    def test_the_owner_is_refused_and_the_step_still_waits(self, tenant_id, awaiting_status, requested_status):
+        from src.core.database.repositories.workflow import WorkflowRepository
+
+        with _CompleteTaskEnv(tenant_id=tenant_id, principal_id=OWNER_ID) as env:
+            task_id = _seed(env, tenant_id, OWNER_ID, status=awaiting_status)
+
+            result = env.call_via(Transport.MCP, task_id=task_id, status=requested_status)
+
+            session = env.get_session()
+            session.expire_all()
+            step = WorkflowRepository(session, tenant_id).get_step_by_id(task_id)
+
+        assert result.is_error
+        result.assert_wire_error("PERMISSION_DENIED", field="task_id")
+        assert step is not None
+        assert step.status == awaiting_status
+        assert step.completed_at is None

@@ -11,7 +11,7 @@ import pytest
 from adcp.types.domains.protocol.list_tasks_request import Filters as ListTasksFilters
 
 from src.core.database.models import WorkflowStep
-from src.core.exceptions import AdCPTaskNotFoundError
+from src.core.exceptions import AdCPAuthorizationError, AdCPTaskNotFoundError
 from tests.factories.principal import PrincipalFactory
 
 
@@ -444,10 +444,12 @@ class TestCompleteTaskTool:
         step = Mock(spec=WorkflowStep)
         step.step_id = "step_123"
         step.context_id = "ctx_123"
-        step.status = "requires_approval"
-        step.step_type = "approval"
+        # The buyer's own unfinished task. A step that waits for the SELLER's approval is not
+        # the buyer's to complete; see test_complete_task_refuses_a_step_awaiting_seller_approval.
+        step.status = "pending"
+        step.step_type = "tool_call"
         step.tool_name = "create_media_buy"
-        step.owner = "publisher"
+        step.owner = "principal"
         step.created_at = datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC)
         # Set explicitly because production READS it: updated_at falls back to created_at
         # when the step is unfinished. An unset Mock attribute returns a Mock, which pydantic
@@ -492,6 +494,33 @@ class TestCompleteTaskTool:
             completed_at=ANY,
             response_data={"manually_completed": True, "completed_by": "principal_123"},
         )
+
+    @pytest.mark.parametrize("awaiting_status", ["requires_approval", "pending_approval"])
+    @pytest.mark.parametrize("requested_status", ["completed", "failed"])
+    async def test_complete_task_refuses_a_step_awaiting_seller_approval(
+        self, mock_uow, mock_workflow_repo, sample_tenant, sample_pending_step, awaiting_status, requested_status
+    ):
+        """A buyer cannot close the step its own media buy waits for the seller's approval on.
+
+        The step is the buyer's, so the principal scope lets the lookup through. But the
+        DECISION on it is the seller's: the admin page offers Approve only while the step
+        still waits, and the approve route runs on that step alone. A buyer that marks it
+        completed leaves the buy unapproved AND takes the seller's Approve button away, so
+        the buy can never be approved. Seen on a live buy; the buyer meant no harm.
+        """
+        complete_task_fn = await self._get_complete_task_fn()
+        sample_pending_step.status = awaiting_status
+        mock_workflow_repo.get_by_step_id_or_raise.return_value = sample_pending_step
+        identity = self._make_identity(sample_tenant)
+
+        with patch("src.core.tools.task_management.WorkflowUoW", return_value=mock_uow):
+            with pytest.raises(AdCPAuthorizationError) as refused:
+                await complete_task_fn(task_id="step_123", status=requested_status, identity=identity)
+
+        assert refused.value.error_code == "PERMISSION_DENIED"
+        assert refused.value.details is not None
+        assert refused.value.details.step_id == "step_123"
+        mock_workflow_repo.update_status.assert_not_called()
 
     async def test_complete_task_rejects_invalid_status(self, mock_uow, mock_workflow_repo, sample_tenant):
         """complete_task rejects an invalid status -- at the MODEL, which is where it is declared.
