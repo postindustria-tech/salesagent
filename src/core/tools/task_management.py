@@ -1,8 +1,8 @@
 """Task management MCP tools (list_tasks, get_task_status, complete_task).
 
-Human-in-the-loop task queue for workflow steps that require approval
-or manual completion. These tools let AI agents query and complete
-pending workflow tasks.
+Task queue for workflow steps. A buyer's agent lists and reads its own tasks, and
+completes its own pending tasks. A step that waits for approval belongs to the seller:
+the buyer can read it and cannot complete it.
 
 This module follows the MCP/A2A shared implementation pattern from CLAUDE.md.
 """
@@ -20,9 +20,14 @@ from pydantic import TypeAdapter
 
 from src.core.audit_logger import get_audit_logger
 from src.core.database.repositories.uow import WorkflowUoW
-from src.core.database.repositories.workflow import StepOrder
-from src.core.errors.details import ConflictDetails, ValidationDetails
+from src.core.database.repositories.workflow import (
+    AWAITING_APPROVAL_STATUSES,
+    BUYER_COMPLETABLE_STATUSES,
+    StepOrder,
+)
+from src.core.errors.details import ConflictDetails, EntityRefDetails, ValidationDetails
 from src.core.exceptions import (
+    AdCPAuthorizationError,
     AdCPConflictError,
     AdCPValidationError,
 )
@@ -475,7 +480,13 @@ async def _complete_task_impl(
         # WRITE: principal A could complete principal B's task (#1808).
         task = uow.workflows.get_by_step_id_or_raise(task_id, principal_id=principal_id)
 
-        if task.status not in ["pending", "in_progress", "requires_approval"]:
+        if task.status in AWAITING_APPROVAL_STATUSES:
+            # The seller decides this step. The admin approval routes act only on a step
+            # that still waits, so a buyer that closes it makes its buy unapprovable.
+            # Refuse before any write.
+            raise AdCPAuthorizationError(details=EntityRefDetails(step_id=task_id), field="task_id")
+
+        if task.status not in BUYER_COMPLETABLE_STATUSES:
             # `resource_id` is conflict.json's own name; `task_id` was a local synonym.
             # FIXME(#2099): `status` is not in the pinned shape -- the pin models a
             # conflict as expected_version vs current_version, not a status string.

@@ -226,6 +226,10 @@ _ENDED_STEP_STATUSES = ("completed", "failed", "rejected")
 #: routes have always accepted beside it.
 AWAITING_APPROVAL_STATUSES = ("requires_approval", "pending_approval")
 
+#: The statuses a buyer may close its own step from with ``complete_task``. A step that
+#: awaits approval is not among them: the seller decides it.
+BUYER_COMPLETABLE_STATUSES = ("pending", "in_progress")
+
 
 class WorkflowRepository(Repository):
     """Tenant-scoped data access for WorkflowStep and ObjectWorkflowMapping.
