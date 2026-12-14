@@ -438,8 +438,9 @@ function generateSecret() {
     input.value = secret;
 
     // Copy to clipboard
-    navigator.clipboard.writeText(secret).then(() => {
-        alert('Secret generated and copied to clipboard!\n\nSave this secret securely - you\'ll need it to verify webhooks.');
+    copyTextWithFallback(secret, 'The generated secret').then(copied => {
+        const outcome = copied ? 'Secret generated and copied to clipboard!' : 'Secret generated. It is shown in the field.';
+        alert(outcome + '\n\nSave this secret securely - you\'ll need it to verify webhooks.');
     });
 }
 

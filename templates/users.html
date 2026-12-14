@@ -852,7 +852,10 @@ document.getElementById('provider').addEventListener('change', function() {
 // Copy redirect URI
 document.getElementById('copy-uri-btn').addEventListener('click', function() {
     const uri = document.getElementById('redirect-uri').textContent;
-    navigator.clipboard.writeText(uri).then(() => {
+    copyTextWithFallback(uri, 'The redirect URI').then(copied => {
+        if (!copied) {
+            return;
+        }
         this.textContent = 'Copied!';
         setTimeout(() => { this.textContent = 'Copy'; }, 2000);
     });
