@@ -31,6 +31,7 @@ from src.core.schemas import (
     Snapshot,
     SnapshotUnavailableReason,
 )
+from src.core.tools._media_buy_transitions import flight_window
 from src.core.tools.media_buy_list import (
     _compute_status,
     _fetch_target_media_buys,
@@ -105,6 +106,8 @@ def make_media_buy(
     # ``_fetch_target_media_buys`` feed it as the latter, so it needs the resolved value
     # too. A corrupt ``status`` deliberately leaves ``wire_status`` unset-as-invalid:
     # those tests exercise refusal at the seam, which reads the persisted column.
+    # The carrier's resolved flight window, from the rule the fetch seam itself applies.
+    buy.flight_start_time, buy.flight_end_time = flight_window(buy)
     try:
         buy.wire_status = MediaBuyStatus(status)
     except ValueError:
@@ -341,6 +344,25 @@ class TestFetchTargetMediaBuys:
             self._run(req, [corrupt])
         assert self.advisories == [], "a refusal carries the error, not an advisory"
 
+    def test_flight_window_is_the_stored_times(self):
+        """The carrier's flight window is the buy's stored start and end time."""
+        start = datetime(2025, 6, 1, 9, 30, tzinfo=UTC)
+        end = datetime(2025, 6, 30, 18, 0, tzinfo=UTC)
+        buy = make_media_buy(start_date=start.date(), end_date=end.date(), start_time=start, end_time=end)
+
+        (carrier,) = self._run(GetMediaBuysRequest(), [buy])
+
+        assert (carrier.flight_start_time, carrier.flight_end_time) == (start, end)
+
+    def test_flight_window_of_a_date_only_row_spans_its_days(self):
+        """A row that stores dates only reports the whole first and last day, in UTC."""
+        buy = make_media_buy(start_date=date(2025, 6, 1), end_date=date(2025, 6, 30))
+
+        (carrier,) = self._run(GetMediaBuysRequest(), [buy])
+
+        assert carrier.flight_start_time == datetime(2025, 6, 1, 0, 0, tzinfo=UTC)
+        assert carrier.flight_end_time == datetime(2025, 6, 30, 23, 59, 59, 999999, tzinfo=UTC)
+
     def test_media_buy_ids_with_status_filter_excludes_non_matching(self):
         active = make_media_buy("buy_active", start_date=date(2025, 1, 1), end_date=date(2025, 12, 31))
         completed = make_media_buy("buy_done", start_date=date(2020, 1, 1), end_date=date(2020, 12, 31))
@@ -424,6 +446,69 @@ class TestGetMediaBuysImpl:
 
         assert len(response.media_buys) == 1
         assert response.media_buys[0].media_buy_id == "buy_active"
+
+    def test_flight_window_is_returned_on_the_buy_and_its_packages(self, patched_internals):
+        """A package with no window of its own reports the buy's; a package with one keeps it."""
+        start = datetime(2020, 1, 1, 9, 30, tzinfo=UTC)
+        end = datetime(2099, 12, 31, 18, 0, tzinfo=UTC)
+        own_start = datetime(2020, 2, 1, tzinfo=UTC)
+        buy = make_media_buy(
+            media_buy_id="buy_1", start_date=start.date(), end_date=end.date(), start_time=start, end_time=end
+        )
+        patched_internals.buys.return_value = [buy]
+        patched_internals.packages.return_value = {
+            "buy_1": [
+                make_package(package_id="pkg_plain"),
+                make_package(package_id="pkg_own", package_config={"start_time": own_start.isoformat()}),
+            ]
+        }
+
+        (listed,) = _get_media_buys_impl(self._make_request(), identity=make_identity()).media_buys
+
+        windows = {p.package_id: (p.start_time, p.end_time) for p in listed.packages}
+        assert windows == {"pkg_plain": (start, end), "pkg_own": (own_start, end)}
+        assert (listed.start_time, listed.end_time) == (start, end)
+
+    def test_buy_window_spans_its_packages_and_skips_a_broken_stored_value(self, patched_internals):
+        """The buy reports the earliest package start and latest package end; a broken value is empty."""
+        start = datetime(2020, 3, 1, tzinfo=UTC)
+        end = datetime(2099, 6, 30, tzinfo=UTC)
+        early = datetime(2020, 1, 15, tzinfo=UTC)
+        late = datetime(2099, 9, 30, tzinfo=UTC)
+        buy = make_media_buy(
+            media_buy_id="buy_1", start_date=start.date(), end_date=end.date(), start_time=start, end_time=end
+        )
+        patched_internals.buys.return_value = [buy]
+        patched_internals.packages.return_value = {
+            "buy_1": [
+                make_package(
+                    package_id="pkg_wide",
+                    package_config={"start_time": early.isoformat(), "end_time": late.isoformat()},
+                ),
+                make_package(package_id="pkg_broken", package_config={"start_time": "not a time"}),
+            ]
+        }
+
+        response = _get_media_buys_impl(self._make_request(), identity=make_identity())
+
+        (listed,) = response.media_buys
+        windows = {p.package_id: (p.start_time, p.end_time) for p in listed.packages}
+        assert windows == {"pkg_wide": (early, late), "pkg_broken": (None, end)}
+        assert (listed.start_time, listed.end_time) == (early, late)
+        assert [e.field for e in response.errors] == ["media_buys[].packages[pkg_broken].start_time"]
+
+    def test_buy_without_packages_reports_its_own_window(self, patched_internals):
+        start = datetime(2020, 3, 1, tzinfo=UTC)
+        end = datetime(2099, 6, 30, tzinfo=UTC)
+        buy = make_media_buy(
+            media_buy_id="buy_1", start_date=start.date(), end_date=end.date(), start_time=start, end_time=end
+        )
+        patched_internals.buys.return_value = [buy]
+        patched_internals.packages.return_value = {}
+
+        (listed,) = _get_media_buys_impl(self._make_request(), identity=make_identity()).media_buys
+
+        assert (listed.start_time, listed.end_time) == (start, end)
 
     # test_missing_principal_raises_rather_than_degrading is REMOVED. It built an identity
     # with principal_id=None and asserted _get_media_buys_impl raised

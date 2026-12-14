@@ -56,6 +56,7 @@ from src.core.errors.codes import ErrorCode
 from src.core.errors.details import ConfigurationDetails, ValidationDetails
 from src.core.resolved_identity import ResolvedIdentity
 from src.core.tools._media_buy_status import resolve_canonical_status, seller_valid_actions
+from src.core.tools._media_buy_transitions import flight_window
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +107,14 @@ class _MediaBuyData:
     revision: int
     # Optional on media_buys[]; NULL when the adapter reported no deadline on create.
     creative_deadline: datetime | None
+    # The flight window the response publishes (get-media-buys-response.json,
+    # media_buys[].start_time / end_time), resolved at the fetch seam by flight_window().
+    # They DO bring the status's date inputs back onto the carrier under other names:
+    # the dates the status was refined against can be read off them. That is accepted
+    # because the wire needs the values. The carrier still holds no persisted status, so
+    # resolve_canonical_status cannot run on it.
+    flight_start_time: datetime
+    flight_end_time: datetime
 
 
 @dataclass
@@ -340,8 +349,13 @@ def _get_media_buys_impl(
                     budget=float(pkg.budget) if pkg.budget is not None else None,
                     bid_price=float(pkg.bid_price) if pkg.bid_price is not None else None,
                     product_id=_blob("product_id"),
-                    start_time=_blob("start_time"),
-                    end_time=_blob("end_time"),
+                    # A package that stores no window of its own runs on the buy's flight.
+                    # A stored value the pinned type rejects renders empty with an
+                    # advisory; it does not fall back to the buy's window.
+                    start_time=_blob("start_time")
+                    if pkg_config.get("start_time") is not None
+                    else buy.flight_start_time,
+                    end_time=_blob("end_time") if pkg_config.get("end_time") is not None else buy.flight_end_time,
                     paused=_blob("paused"),
                     # Absent means the buy-level creative_deadline applies
                     # (get-media-buys-response.json, packages[].creative_deadline).
@@ -390,6 +404,12 @@ def _get_media_buys_impl(
                 confirmed_at=buy.confirmed_at,
                 revision=buy.revision,
                 creative_deadline=buy.creative_deadline,
+                # The pinned schema defines these as the earliest package start and the
+                # latest package end; a buy with no packages reports its own window.
+                start_time=min(
+                    (p.start_time for p in response_packages if p.start_time), default=buy.flight_start_time
+                ),
+                end_time=max((p.end_time for p in response_packages if p.end_time), default=buy.flight_end_time),
             )
         )
 
@@ -562,6 +582,7 @@ def _fetch_target_media_buys(
             if filter_statuses is not None and wire_status not in filter_statuses:
                 continue
             revision = _persisted_revision(buy)
+            flight_start_time, flight_end_time = _persisted_flight_window(buy)
         except AdCPPersistedStateError as exc:
             if buyer_named_rows:
                 # The buyer named this row, so a listing without it answers "no such
@@ -583,6 +604,8 @@ def _fetch_target_media_buys(
                 confirmed_at=buy.confirmed_at,
                 revision=revision,
                 creative_deadline=buy.creative_deadline,
+                flight_start_time=flight_start_time,
+                flight_end_time=flight_end_time,
             )
         )
     return renderable
@@ -660,6 +683,22 @@ def _persisted_revision(buy) -> int:
             field="revision",
         )
     return revision
+
+
+def _persisted_flight_window(buy: MediaBuy) -> tuple[datetime, datetime]:
+    """Return the buy's flight window in UTC, refusing a row that stores none.
+
+    ``flight_window`` owns the rule: the stored times win over the stored dates, and a
+    date-only row spans its first and last day. Both date columns are NOT NULL, so a row
+    without a window is a seller-side store defect, refused like a bad revision.
+    """
+    window = flight_window(buy)
+    if window is None:
+        raise AdCPPersistedStateError(
+            details=ConfigurationDetails(media_buy_id=buy.media_buy_id, rejected_value=repr(None)),
+            field="start_time",
+        )
+    return window
 
 
 def _compute_status(buy: MediaBuy, today: date) -> MediaBuyStatus:
