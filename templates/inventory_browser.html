@@ -653,8 +653,10 @@ async function saveProductAssignment() {
 }
 
 function copyInventoryId(id) {
-    navigator.clipboard.writeText(id).then(() => {
-        alert('Inventory ID copied to clipboard!');
+    copyTextWithFallback(id, 'The inventory ID').then(copied => {
+        if (copied) {
+            alert('Inventory ID copied to clipboard!');
+        }
     });
 }
 

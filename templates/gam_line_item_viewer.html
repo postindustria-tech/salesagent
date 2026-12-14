@@ -866,11 +866,10 @@ function showError(message) {
 
 function copyProductJson() {
     const jsonText = document.getElementById('productJsonContent').textContent;
-    navigator.clipboard.writeText(jsonText).then(() => {
-        alert('Product JSON copied to clipboard!');
-    }).catch(err => {
-        console.error('Failed to copy:', err);
-        alert('Failed to copy JSON. Please select and copy manually.');
+    copyTextWithFallback(jsonText, 'The product JSON').then(copied => {
+        if (copied) {
+            alert('Product JSON copied to clipboard!');
+        }
     });
 }
 </script>
