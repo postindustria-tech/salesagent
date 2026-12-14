@@ -106,7 +106,10 @@ function copyToClipboard(buttonOrText) {
         buttonElement = buttonOrText;
     }
 
-    navigator.clipboard.writeText(textToCopy).then(() => {
+    copyTextWithFallback(textToCopy, 'This text').then(copied => {
+        if (!copied) {
+            return;
+        }
         const originalText = buttonElement.textContent;
         buttonElement.textContent = 'Copied!';
         setTimeout(() => {
@@ -1371,7 +1374,10 @@ function copyA2AConfig(principalId, principalName) {
     const originalText = button.textContent;
 
     // Copy to clipboard
-    navigator.clipboard.writeText(JSON.stringify(a2aConfig, null, 2)).then(() => {
+    copyTextWithFallback(JSON.stringify(a2aConfig, null, 2), `A2A configuration for "${principalName}"`).then(copied => {
+        if (!copied) {
+            return;
+        }
         // Show success feedback
         button.textContent = '✓ Copied!';
         button.classList.add('btn-success');
@@ -1382,8 +1388,6 @@ function copyA2AConfig(principalId, principalName) {
             button.classList.remove('btn-success');
             button.classList.add('btn-outline-primary');
         }, 2000);
-    }).catch(err => {
-        alert('Failed to copy to clipboard: ' + err.message);
     });
 }
 
@@ -1420,7 +1424,10 @@ function copyMCPConfig(principalId, principalName) {
     const originalText = button.textContent;
 
     // Copy to clipboard
-    navigator.clipboard.writeText(JSON.stringify(mcpConfig, null, 2)).then(() => {
+    copyTextWithFallback(JSON.stringify(mcpConfig, null, 2), `MCP configuration for "${principalName}"`).then(copied => {
+        if (!copied) {
+            return;
+        }
         // Show success feedback
         button.textContent = '✓ Copied!';
         button.classList.add('btn-success');
@@ -1431,8 +1438,6 @@ function copyMCPConfig(principalId, principalName) {
             button.classList.remove('btn-success');
             button.classList.add('btn-outline-primary');
         }, 2000);
-    }).catch(err => {
-        alert('Failed to copy to clipboard: ' + err.message);
     });
 }
 
@@ -1671,8 +1676,11 @@ function copyServiceAccountEmail() {
     const emailElement = document.querySelector('code');
     if (emailElement) {
         const email = emailElement.textContent;
-        navigator.clipboard.writeText(email).then(() => {
-            const button = event.target;
+        const button = event.target;
+        copyTextWithFallback(email, 'The service account email').then(copied => {
+            if (!copied) {
+                return;
+            }
             const originalText = button.textContent;
             button.textContent = '✓ Copied!';
             button.classList.add('btn-success');
