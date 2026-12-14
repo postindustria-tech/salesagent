@@ -4244,16 +4244,14 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
             # field pointer graded by then_error_field_contains; xpassing on a2a, mcp and
             # rest. Suggestion parity for get_media_buys stays pinned by
             # tests/integration/test_request_validation_suggestion_parity.py.
-            # Package details omit the flight window. The buyer supplies start/end in the
-            # Given, the pinned 3.1 core/package.json names the echo fields start_time /
-            # end_time (optional — required is ["package_id"]), and production does not
-            # populate them on the packages get_media_buys returns.
-            #
-            # Declared HERE rather than inside _assert_flight_dates_present, where an
-            # xfail keyed on the outcome could not fail in either direction: it passed
-            # when the fields were present and excused itself when they were not, so a
-            # seller that stopped echoing them entirely would never have turned it red
-            # . As a tag this XPASSes the day production populates them.
+            # The flight window is no longer the gap: get_media_buys returns start_time /
+            # end_time on the buy and on each package, and the scenario's flight-date Then
+            # passes. What still fails is the NEXT Then, "each package should include
+            # creative approval state when creatives are assigned": the scenario's Given
+            # assigns no creative, so no package can carry creative_approvals. That is a
+            # gap in the scenario's setup, so the reason string this set applies
+            # ("spec-production gap") is stale for this tag. Measured with --runxfail on
+            # a2a, mcp and rest: all three fail on that Then and on nothing earlier.
             "T-UC-019-main",
             # GRADUATED: T-UC-019-partition-approval and T-UC-019-boundary-approval. The
             # entry read "Creative approval mapping — not implemented", which was false on

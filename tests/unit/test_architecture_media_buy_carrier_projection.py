@@ -62,8 +62,13 @@ def test_rederivation_is_inexpressible_not_merely_unused() -> None:
     ``persisted_lifecycle``) passes all three tests here. That blind spot is SHARED by
     the whole guard, and it is stated rather than papered over: an earlier version of
     this docstring claimed the opposite, and the claim measured false.
+
+    ``flight_start_time`` / ``flight_end_time`` are a live case of it. The response
+    publishes the flight window, so the carrier holds it, and the dates a status is
+    refined against can be read off those two fields. What this test still pins is that
+    the carrier has no persisted status, so the resolver cannot run on it.
     """
-    from datetime import date
+    from datetime import UTC, date, datetime
 
     carrier = _MediaBuyData(
         media_buy_id="mb_1",
@@ -77,6 +82,8 @@ def test_rederivation_is_inexpressible_not_merely_unused() -> None:
         confirmed_at=None,
         revision=1,
         creative_deadline=None,
+        flight_start_time=datetime(2026, 1, 1, tzinfo=UTC),
+        flight_end_time=datetime(2026, 1, 2, tzinfo=UTC),
     )
 
     with pytest.raises(AttributeError):
