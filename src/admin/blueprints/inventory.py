@@ -12,6 +12,12 @@ from src.core.config import get_settings
 from src.core.database.database_session import get_db_session
 from src.core.database.models import GAMInventory, GAMOrder, MediaBuy, Tenant
 from src.core.database.repositories.principal import PrincipalRepository
+from src.core.database.repositories.uow import GAMInventoryUoW
+from src.services.format_declarations import (
+    draft_format_declarations,
+    inventory_sizes,
+    read_creative_catalogue,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1359,65 +1365,60 @@ def get_inventory_sizes(tenant_id):
         if not inventory_ids:
             return jsonify({"sizes": [], "count": 0})
 
-        # Query inventory items
-        with get_db_session() as db_session:
-            stmt = select(GAMInventory).filter(
-                GAMInventory.tenant_id == tenant_id,
-                GAMInventory.inventory_id.in_(inventory_ids),
-            )
-            items = list(db_session.scalars(stmt).all())
+        with GAMInventoryUoW(tenant_id) as uow:
+            assert uow.inventory is not None
+            items = uow.inventory.with_placement_ad_units(inventory_ids)
+            sizes = {(size.width, size.height) for item in items for size in inventory_sizes(item.inventory_metadata)}
 
-            # Resolve placements to their constituent ad units (placements don't
-            # carry sizes — only ad_unit_ids pointing to the ad units that do).
-            placement_au_ids = set()
-            for item in items:
-                if item.inventory_type == "placement":
-                    meta = item.inventory_metadata or {}
-                    placement_au_ids.update(meta.get("ad_unit_ids", []))
-            # Exclude ad units already fetched directly
-            placement_au_ids -= {item.inventory_id for item in items if item.inventory_type == "ad_unit"}
-            if placement_au_ids:
-                au_stmt = select(GAMInventory).filter(
-                    GAMInventory.tenant_id == tenant_id,
-                    GAMInventory.inventory_type == "ad_unit",
-                    GAMInventory.inventory_id.in_(list(placement_au_ids)),
-                )
-                items.extend(db_session.scalars(au_stmt).all())
-
-            # Extract sizes from inventory metadata (ad_unit rows only)
-            sizes = set()
-            for item in items:
-                metadata = item.inventory_metadata or {}
-                if not isinstance(metadata, dict):
-                    continue
-
-                # GAM sync writes sizes as dicts ({"width": W, "height": H} — see
-                # src/adapters/gam_inventory_discovery.py:54,70). Legacy rows may still
-                # hold "WxH" strings. Normalize both shapes to "WxH" here.
-                item_sizes = metadata.get("sizes", [])
-                if isinstance(item_sizes, list):
-                    for size in item_sizes:
-                        if isinstance(size, dict) and "width" in size and "height" in size:
-                            sizes.add(f"{size['width']}x{size['height']}")
-                        elif isinstance(size, str) and "x" in size:
-                            sizes.add(size)
-
-            # Sort sizes by width, then height
-            def size_sort_key(s):
-                try:
-                    w, h = s.split("x")
-                    return (int(w), int(h))
-                except (ValueError, AttributeError):
-                    return (0, 0)
-
-            sorted_sizes = sorted(sizes, key=size_sort_key)
-
-            logger.info(
-                f"Extracted {len(sorted_sizes)} unique sizes from {len(items)} inventory items for tenant {tenant_id}"
-            )
-
-            return jsonify({"sizes": sorted_sizes, "count": len(sorted_sizes)})
+        sorted_sizes = [f"{width}x{height}" for width, height in sorted(sizes)]
+        logger.info(
+            f"Extracted {len(sorted_sizes)} unique sizes from {len(items)} inventory items for tenant {tenant_id}"
+        )
+        return jsonify({"sizes": sorted_sizes, "count": len(sorted_sizes)})
 
     except Exception as e:
         logger.error(f"Error fetching inventory sizes: {e}", exc_info=True)
         return jsonify({"error": str(e)}), 500
+
+
+@inventory_bp.route("/api/tenant/<tenant_id>/inventory/format-declarations", methods=["GET"])
+@require_tenant_access(api_mode=True)
+def get_format_declarations(tenant_id):
+    """Draft ``format_options`` from the sizes of the selected ad units and placements.
+
+    Query Parameters:
+        ids: Comma-separated inventory_ids (ad units or placements)
+
+    Returns:
+        JSON with ``format_options`` (the declarations), ``text`` (them as the form's
+        textarea takes them), ``skipped`` (sizes left out, each with a reason) and
+        ``warnings``; or ``error`` when there is nothing to draft from.
+    """
+    inventory_ids = [id.strip() for id in request.args.get("ids", "").split(",") if id.strip()]
+    if not inventory_ids:
+        return jsonify({"error": "Select ad units or placements first."}), 400
+
+    with GAMInventoryUoW(tenant_id) as uow:
+        assert uow.inventory is not None
+        items = uow.inventory.with_placement_ad_units(inventory_ids)
+        sizes = [size for item in items for size in inventory_sizes(item.inventory_metadata)]
+    if not items:
+        return jsonify({"error": "The selected ad units and placements are not in the synced inventory. Sync it."}), 422
+    if not sizes:
+        return jsonify(
+            {
+                "error": "The selected inventory has no synced sizes. A placement needs its ad units synced, "
+                "and an ad unit without fixed sizes (for example a fluid one) has none to declare."
+            }
+        ), 422
+
+    catalogue, catalogue_complete = read_creative_catalogue(tenant_id)
+    draft = draft_format_declarations(sizes, catalogue, catalogue_complete=catalogue_complete)
+    return jsonify(
+        {
+            "format_options": draft.declarations,
+            "text": draft.text,
+            "skipped": [{"size": skipped.size, "reason": skipped.reason} for skipped in draft.skipped],
+            "warnings": draft.warnings,
+        }
+    )

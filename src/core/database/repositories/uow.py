@@ -39,6 +39,7 @@ from src.core.database.repositories.account import AccountRepository
 from src.core.database.repositories.creative import CreativeAssignmentRepository, CreativeRepository
 from src.core.database.repositories.currency_limit import CurrencyLimitRepository
 from src.core.database.repositories.effects import begin_effects, drain_after_commit, end_effects
+from src.core.database.repositories.gam_inventory import GAMInventoryRepository
 from src.core.database.repositories.idempotency_attempt import IdempotencyAttemptRepository
 from src.core.database.repositories.media_buy import MediaBuyRepository
 from src.core.database.repositories.product import OfferedProduct, ProductRepository, offered_products
@@ -535,3 +536,15 @@ class PublisherUoW(BaseUoW):
         "publishers": PublisherRepository,
         "tenant_config": TenantConfigRepository,
     }
+
+
+class GAMInventoryUoW(BaseUoW):
+    """Unit of Work for reading a tenant's synced GAM inventory in the admin UI.
+
+    Args:
+        tenant_id: Tenant scope for all repository queries.
+    """
+
+    inventory: GAMInventoryRepository | None
+
+    _REPOSITORIES: ClassVar[Mapping[str, type]] = {"inventory": GAMInventoryRepository}
