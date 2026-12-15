@@ -1515,6 +1515,18 @@
                     </div>
                 </div>
 
+                <!-- Sandbox Accounts -->
+                <div class="form-section">
+                    <h3>Sandbox Accounts</h3>
+                    <div class="checkbox-group">
+                        <input type="hidden" name="account_sandbox_present" value="1">
+                        <input type="checkbox" id="account_sandbox" name="account_sandbox"
+                               {% if tenant.account_sandbox %}checked{% endif %}>
+                        <label for="account_sandbox">Accept sandbox accounts from buyers</label>
+                        <small>A buyer's agent can then create a sandbox account for testing. Buys on a sandbox account are simulated: nothing is created in the ad server, and the delivery numbers are not real. Regular accounts are not affected.</small>
+                    </div>
+                </div>
+
                 <!-- Creative Review -->
                 <div class="form-section">
                     <h3>Creative Review</h3>

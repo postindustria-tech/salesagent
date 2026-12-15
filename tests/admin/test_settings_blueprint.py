@@ -17,6 +17,7 @@ Uses factory-boy factories per tests/CLAUDE.md.
 
 from __future__ import annotations
 
+import re
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -426,6 +427,90 @@ class TestGeneralSettingsLeavesOtherSectionsAlone:
         assert refreshed.name == "Renamed Publisher"
         assert refreshed.human_review_required is True
         assert refreshed.enable_axe_signals is True
+
+
+class TestBusinessRulesSandboxAccounts:
+    """POST /tenant/<id>/settings/business-rules saves whether the seller accepts sandbox accounts.
+
+    ``Tenant.account_sandbox`` is what ``get_adcp_capabilities`` declares as ``account.sandbox``
+    and what ``sync_accounts`` checks before it provisions a sandbox account. It had no switch
+    in the admin UI, so a publisher could turn it on only in the database.
+
+    A checkbox that is not ticked sends nothing, so the form carries the hidden field
+    ``account_sandbox_present``. Without that field the request did not come from this form
+    section and the setting is left alone.
+    """
+
+    def test_ticked_box_turns_sandbox_accounts_on(self, client, factory_session):
+        tenant = TenantFactory(account_sandbox=False)
+        _auth_session(client, tenant.tenant_id)
+
+        response = client.post(
+            f"/tenant/{tenant.tenant_id}/settings/business-rules",
+            data={"account_sandbox_present": "1", "account_sandbox": "on"},
+            follow_redirects=False,
+        )
+
+        assert response.status_code == 200
+        factory_session.expire_all()
+        assert factory_session.get(Tenant, tenant.tenant_id).account_sandbox is True
+
+    def test_unticked_box_turns_sandbox_accounts_off(self, client, factory_session):
+        tenant = TenantFactory(account_sandbox=True)
+        _auth_session(client, tenant.tenant_id)
+
+        response = client.post(
+            f"/tenant/{tenant.tenant_id}/settings/business-rules",
+            data={"account_sandbox_present": "1"},
+            follow_redirects=False,
+        )
+
+        assert response.status_code == 200
+        factory_session.expire_all()
+        assert factory_session.get(Tenant, tenant.tenant_id).account_sandbox is False
+
+    def test_request_without_the_field_leaves_the_setting_alone(self, client, factory_session):
+        tenant = TenantFactory(account_sandbox=True)
+        _auth_session(client, tenant.tenant_id)
+
+        response = client.post(
+            f"/tenant/{tenant.tenant_id}/settings/business-rules",
+            json={"order_name_template": "{campaign_name}"},
+        )
+
+        assert response.status_code == 200
+        factory_session.expire_all()
+        assert factory_session.get(Tenant, tenant.tenant_id).account_sandbox is True
+
+    def test_form_post_without_the_hidden_field_leaves_the_setting_alone(self, client, factory_session):
+        """A page loaded before this section existed, or another form, must not switch it off."""
+        tenant = TenantFactory(account_sandbox=True)
+        _auth_session(client, tenant.tenant_id)
+
+        response = client.post(
+            f"/tenant/{tenant.tenant_id}/settings/business-rules",
+            data={"order_name_template": "{campaign_name}"},
+            follow_redirects=False,
+        )
+
+        assert response.status_code == 200
+        factory_session.expire_all()
+        assert factory_session.get(Tenant, tenant.tenant_id).account_sandbox is True
+
+    @pytest.mark.parametrize("stored", [True, False])
+    def test_settings_page_sends_the_fields_the_route_reads(self, client, factory_session, stored):
+        """The page carries the two field names the route parses, and shows the stored value."""
+        tenant = TenantFactory(account_sandbox=stored)
+        _auth_session(client, tenant.tenant_id)
+
+        response = client.get(f"/tenant/{tenant.tenant_id}/settings", follow_redirects=True)
+
+        assert response.status_code == 200
+        page = response.get_data(as_text=True)
+        assert 'name="account_sandbox_present"' in page
+        checkbox = re.search(r'<input type="checkbox" id="account_sandbox" name="account_sandbox"[^>]*>', page)
+        assert checkbox is not None
+        assert ("checked" in checkbox.group(0)) is stored
 
 
 class TestApproximatedDomainTenantOwnership:
