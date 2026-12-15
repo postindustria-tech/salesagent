@@ -116,6 +116,27 @@ class TestMediaBuyPageWarnsBeforeApproval:
         assert "create orders and line items in the ad server" in confirmation
         assert "sandbox" not in confirmation
 
+    @staticmethod
+    def _progress_steps(html: str) -> list[str]:
+        """The step labels of the window shown while an approval runs."""
+        block = re.search(r'<div id="progressSteps"[^>]*>(.*?)</div>\s*</div>\s*`;', html, re.DOTALL)
+        assert block is not None, "the page has no approval progress window"
+        return [label.strip() for label in re.findall(r'class="progress-step"[^>]*>⏳ ([^<]+)</div>', block.group(1))]
+
+    def test_the_progress_window_of_a_sandbox_buy_names_no_ad_server_step(self, client, factory_session):
+        steps = self._progress_steps(self._page(client, seed_pending_buy(starts_in_days=7, sandbox_account=True)))
+        assert steps == ["Approving the simulated buy...", "Finalizing..."]
+
+    def test_the_progress_window_of_a_regular_buy_keeps_the_ad_server_steps(self, client, factory_session):
+        steps = self._progress_steps(self._page(client, seed_pending_buy(starts_in_days=7)))
+        assert steps == [
+            "Creating order in ad server...",
+            "Creating line items...",
+            "Uploading creatives...",
+            "Approving order...",
+            "Finalizing...",
+        ]
+
 
 class TestApprovalMessage:
     def _approve(self, client, seeded) -> list[tuple[str, str]]:
