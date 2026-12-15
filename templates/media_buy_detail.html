@@ -839,11 +839,17 @@ function showLoadingOverlay() {
             <h2 style="margin-bottom: 1rem; font-size: 1.5rem;">Processing Approval...</h2>
             <p style="color: #ccc; margin-bottom: 1.5rem;">This may take 30-60 seconds</p>
             <div id="progressSteps" style="text-align: left; background: rgba(255,255,255,0.1); padding: 1rem; border-radius: 8px;">
+                {# A sandbox buy is simulated: no step of its approval touches the ad server. #}
+                {% if is_sandbox %}
+                <div class="progress-step">⏳ Approving the simulated buy...</div>
+                <div class="progress-step" style="opacity: 0.5;">⏳ Finalizing...</div>
+                {% else %}
                 <div class="progress-step">⏳ Creating order in ad server...</div>
                 <div class="progress-step" style="opacity: 0.5;">⏳ Creating line items...</div>
                 <div class="progress-step" style="opacity: 0.5;">⏳ Uploading creatives...</div>
                 <div class="progress-step" style="opacity: 0.5;">⏳ Approving order...</div>
                 <div class="progress-step" style="opacity: 0.5;">⏳ Finalizing...</div>
+                {% endif %}
             </div>
         </div>
     `;
