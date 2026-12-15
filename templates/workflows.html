@@ -78,7 +78,12 @@
                 <tbody>
                     {% for buy in media_buys %}
                     <tr id="{{ buy.media_buy_id }}" data-status="{{ buy.status }}">
-                        <td><code>{{ buy.media_buy_id }}</code></td>
+                        <td>
+                            <code>{{ buy.media_buy_id }}</code>
+                            {% if buy.media_buy_id in sandbox_buy_ids %}
+                            <span class="status status-sandbox" title="Sandbox account: the buy is simulated and nothing is created in the ad server">Sandbox</span>
+                            {% endif %}
+                        </td>
                         <td>{{ buy.name or buy.order_name }}</td>
                         <td>{{ buy.advertiser_name }}</td>
                         <td>${{ "{:,.0f}".format(buy.budget) }}</td>
@@ -344,6 +349,11 @@
 .status-error {
     background: #f8d7da;
     color: #721c24;
+}
+
+.status-sandbox {
+    background: #e2e3f3;
+    color: #383d7c;
 }
 
 details summary {

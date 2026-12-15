@@ -10,6 +10,13 @@
     </div>
 </div>
 
+{% if is_sandbox %}
+<div class="alert alert-sandbox" id="sandbox-notice">
+    <strong>Sandbox buy</strong>
+    <p style="margin: 0.5rem 0 0 0;">This media buy is on a sandbox account. It is simulated: nothing is created in the ad server, and its delivery numbers are not real.</p>
+</div>
+{% endif %}
+
 <!-- Approval Alert -->
 {% if pending_approval_step %}
 <div class="alert alert-warning">
@@ -21,7 +28,7 @@
         <div style="display: flex; gap: 0.5rem;">
             {# The confirmation says what approving THIS step does: an update's step applies the update, it books nothing. #}
             <form method="POST" action="{{ url_for('operations.approve_media_buy', tenant_id=tenant_id, media_buy_id=media_buy.media_buy_id) }}" style="display: inline;" onsubmit="return handleApprovalSubmit(event, this)"
-                  data-confirm="{% if pending_approval_step.tool_name == 'update_media_buy' %}Are you sure you want to approve this update? This will apply the requested update to this media buy.{% else %}Are you sure you want to approve this media buy? This will create orders and line items in the ad server.{% endif %}">
+                  data-confirm="{% if pending_approval_step.tool_name == 'update_media_buy' %}Are you sure you want to approve this update? This will apply the requested update to this media buy.{% elif is_sandbox %}Are you sure you want to approve this sandbox media buy? It is simulated: nothing is created in the ad server.{% else %}Are you sure you want to approve this media buy? This will create orders and line items in the ad server.{% endif %}">
                 <input type="hidden" name="action" value="approve">
                 <input type="hidden" name="step_id" value="{{ pending_approval_step.step_id }}">
                 <button type="submit" class="btn btn-success btn-sm" id="approveBtn">
@@ -497,6 +504,12 @@
     background-color: #d1ecf1;
     border-color: #17a2b8;
     color: #0c5460;
+}
+
+.alert-sandbox {
+    background-color: #e2e3f3;
+    border-color: #5a61b8;
+    color: #383d7c;
 }
 
 /* Workflow Timeline */
