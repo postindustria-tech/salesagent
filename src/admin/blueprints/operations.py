@@ -15,6 +15,7 @@ from src.admin.utils import (
     reject_workflow_step_once,
     require_tenant_access,
 )
+from src.admin.utils.helpers import SANDBOX_BUY_APPROVED
 from src.core.database.models import PersistedMediaBuyStatus, PushNotificationConfig
 from src.core.database.repositories.media_buy import MediaBuyRepository
 from src.core.database.repositories.principal import PrincipalRepository
@@ -119,6 +120,8 @@ def media_buy_detail(tenant_id, media_buy_id):
 
         if not media_buy:
             return "Media buy not found", 404
+
+        is_sandbox = media_buy_id in repo.sandbox_media_buy_ids([media_buy_id])
 
         # The buy's owner, loaded ONCE: the same stored-ids resolution the approval
         # path uses, so the template's principal and the adapter's identity are one
@@ -268,6 +271,7 @@ def media_buy_detail(tenant_id, media_buy_id):
             "media_buy_detail.html",
             tenant_id=tenant_id,
             media_buy=media_buy,
+            is_sandbox=is_sandbox,
             principal=principal,
             packages=packages,
             workflow_steps=workflow_steps,
@@ -410,6 +414,8 @@ def approve_media_buy(tenant_id, media_buy_id, **kwargs):
             db_session.commit()
 
             if media_buy and media_buy.status == "pending_approval":
+                # Read before the writer runs, as the other reads of this route are.
+                is_sandbox = media_buy_id in approve_repo.sandbox_media_buy_ids([media_buy_id])
                 approval = approve_media_buy_through_writer(media_buy_id, tenant_id, approved_by=user_email)
 
                 if approval.outcome is ApprovalOutcome.HELD_PENDING_CREATIVES or not approval.ok:
@@ -455,7 +461,10 @@ def approve_media_buy(tenant_id, media_buy_id, **kwargs):
                         create_media_buy_approved_result,
                     )
 
-                flash_media_buy_created(approval, "Media buy approved and order created successfully")
+                flash_media_buy_created(
+                    approval,
+                    SANDBOX_BUY_APPROVED if is_sandbox else "Media buy approved and order created successfully",
+                )
             else:
                 db_session.commit()
                 flash("Media buy approved successfully", "success")

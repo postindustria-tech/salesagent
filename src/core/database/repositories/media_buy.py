@@ -21,6 +21,7 @@ from sqlalchemy import and_, select
 from sqlalchemy.orm import Session, joinedload
 
 from src.core.database.models import (
+    Account,
     CreativeAssignment,
     MediaBuy,
     MediaPackage,
@@ -437,6 +438,31 @@ class MediaBuyRepository(SessionEffectsMixin):
         return list(
             self._session.scalars(
                 select(MediaBuy).where(MediaBuy.tenant_id == self._tenant_id).order_by(MediaBuy.created_at.desc())
+            ).all()
+        )
+
+    def sandbox_media_buy_ids(self, media_buy_ids: Collection[str]) -> set[str]:
+        """The subset of *media_buy_ids* booked on a sandbox account of this tenant.
+
+        Read from the buy's own account row: a buy with no account, or on an account whose
+        ``sandbox`` is NULL or false, is not a sandbox buy (NULL and false are one answer,
+        as in ``ResolvedIdentity.in_sandbox``). Such a buy is served by the simulating
+        adapter, so nothing of it exists in the ad server.
+        """
+        if not media_buy_ids:
+            return set()
+        return set(
+            self._session.scalars(
+                select(MediaBuy.media_buy_id)
+                .join(
+                    Account,
+                    and_(Account.tenant_id == MediaBuy.tenant_id, Account.account_id == MediaBuy.account_id),
+                )
+                .where(
+                    MediaBuy.tenant_id == self._tenant_id,
+                    MediaBuy.media_buy_id.in_(list(media_buy_ids)),
+                    Account.sandbox.is_(True),
+                )
             ).all()
         )
 

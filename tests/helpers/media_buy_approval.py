@@ -162,7 +162,13 @@ def pending_media_buy(
     )
 
 
-def seed_pending_buy(*, starts_in_days: int, status: str = "pending_approval", **media_buy_fields: Any) -> SeededBuy:
+def seed_pending_buy(
+    *,
+    starts_in_days: int,
+    status: str = "pending_approval",
+    sandbox_account: bool = False,
+    **media_buy_fields: Any,
+) -> SeededBuy:
     """Seed a tenant + product + pending-approval buy + its approval step.
 
     The buy carries everything ``execute_approved_media_buy`` reconstructs from: a
@@ -177,10 +183,17 @@ def seed_pending_buy(*, starts_in_days: int, status: str = "pending_approval", *
     creative-approval route, which unblocks a buy that is already waiting rather than
     approving one from scratch. ``media_buy_fields`` are further columns of the buy row.
 
+    ``sandbox_account=True`` books the buy on its own account with ``sandbox`` set, and
+    grants the buy's principal access to it. The tenant also gets its ``adapter_config``
+    row, which the simulating adapter a sandbox account is served by requires.
+
     Requires the factories to be bound to a session (the ``factory_session`` fixture).
     """
     from src.core.context_manager import ContextManager
     from tests.factories import (
+        AccountFactory,
+        AdapterConfigFactory,
+        AgentAccountAccessFactory,
         MediaPackageFactory,
         PricingOptionFactory,
         PrincipalFactory,
@@ -192,6 +205,11 @@ def seed_pending_buy(*, starts_in_days: int, status: str = "pending_approval", *
 
     tenant = TenantFactory(tenant_id=f"t_appr_{suffix}", ad_server="mock")
     principal = PrincipalFactory(tenant=tenant, principal_id=f"p_appr_{suffix}")
+    if sandbox_account:
+        account = AccountFactory(tenant=tenant, account_id=f"acct_sbx_{suffix}", sandbox=True)
+        AgentAccountAccessFactory(tenant=tenant, principal=principal, account=account)
+        AdapterConfigFactory(tenant=tenant, adapter_type="mock")
+        media_buy_fields["account_id"] = account.account_id
     product = ProductFactory(tenant=tenant, product_id=f"prod_appr_{suffix}")
     PricingOptionFactory(product=product)
 
