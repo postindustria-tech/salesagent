@@ -407,6 +407,11 @@ class PolicyService:
             if "brand_manifest_policy" in updates:
                 tenant.brand_manifest_policy = updates["brand_manifest_policy"]
 
+            # Whether the seller accepts sandbox accounts: what get_adcp_capabilities declares
+            # as account.sandbox and what sync_accounts checks before it provisions one.
+            if "account_sandbox" in updates:
+                tenant.account_sandbox = updates["account_sandbox"]
+
             # Update product ranking prompt
             if "product_ranking_prompt" in updates:
                 tenant.product_ranking_prompt = updates["product_ranking_prompt"]

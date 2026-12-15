@@ -1092,6 +1092,12 @@ def parse_form_data_to_policy_updates(form_data) -> dict[str, Any]:
     if "enable_axe_signals" in form_data:
         updates["enable_axe_signals"] = form_data.get("enable_axe_signals") in [True, "true", "on", 1, "1"]
 
+    # A checkbox that is not ticked sends nothing. The form section sends the hidden field
+    # account_sandbox_present. With it, a missing checkbox means off. Without it, the
+    # setting is left alone.
+    if "account_sandbox" in form_data or "account_sandbox_present" in form_data:
+        updates["account_sandbox"] = form_data.get("account_sandbox") in [True, "true", "on", 1, "1"]
+
     if "brand_manifest_policy" in form_data:
         policy_value = form_data.get("brand_manifest_policy", "").strip()
         logger.info(f"Parsing brand_manifest_policy: received '{policy_value}'")
