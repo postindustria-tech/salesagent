@@ -365,7 +365,77 @@ Target users based on local weather conditions for maximum relevance.</div>
                product KEEPS the legacy arm it already has; it is no longer editable here. #}
 
             {% include 'components/format_options_editor.html' %}
+            <div class="form-group">
+                <button type="button" id="generate-formats-btn" class="btn btn-secondary" {% if not inventory_synced %}disabled{% endif %}>
+                    Generate formats from the selected ad units and placements
+                </button>
+                <small style="display: block; color: #666;">
+                    Writes one image declaration per banner size of the selected inventory. Review the text before saving.
+                </small>
+                <div id="generate-formats-status" role="status" style="margin-top: 0.5rem; font-size: 0.85rem;"></div>
+            </div>
         </div><!-- end creative-formats-section -->
+
+<script>
+// "Generate formats": fill format_options from the sizes of the selected GAM inventory.
+(function () {
+    const button = document.getElementById('generate-formats-btn');
+    const status = document.getElementById('generate-formats-status');
+    const url = {{ url_for('inventory.get_format_declarations', tenant_id=tenant_id) | tojson }};
+
+    function show(lines, isError) {
+        status.replaceChildren(...lines.map(line => {
+            const row = document.createElement('div');
+            row.textContent = line;
+            return row;
+        }));
+        status.style.color = isError ? '#b00020' : '#555';
+    }
+
+    button.addEventListener('click', async function () {
+        if (button.disabled) return;  // a second click while a request runs does nothing
+        const ids = ['targeted_ad_unit_ids', 'targeted_placement_ids']
+            .flatMap(fieldId => (document.getElementById(fieldId).value || '').split(','))
+            .map(id => id.trim())
+            .filter(Boolean);
+        if (ids.length === 0) {
+            show(['Select ad units or placements first.'], true);
+            return;
+        }
+        button.disabled = true;
+        show(['Generating...'], false);
+        try {
+            const response = await fetch(`${url}?ids=${encodeURIComponent(ids.join(','))}`, { credentials: 'same-origin' });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                show([data.error || `Could not generate formats (HTTP ${response.status}).`], true);
+                return;
+            }
+            const notes = [
+                ...(data.skipped || []).map(skipped => `Skipped ${skipped.size}: ${skipped.reason}`),
+                ...(data.warnings || []),
+            ];
+            if (!data.text) {
+                show(['No banner size to declare.', ...notes], true);
+                return;
+            }
+            const textarea = document.getElementById('format_options');
+            const current = textarea.value.trim();
+            if (current && current !== data.text.trim()
+                && !window.confirm('Replace the format declarations already in the box with the generated ones?')) {
+                show(['Nothing was changed.', ...notes], false);
+                return;
+            }
+            textarea.value = data.text;
+            show([`Wrote ${data.format_options.length} declaration(s). Review them before saving.`, ...notes], false);
+        } catch (error) {
+            show([`Could not generate formats: ${error.message}`], true);
+        } finally {
+            button.disabled = {{ 'false' if inventory_synced else 'true' }};
+        }
+    });
+})();
+</script>
 
         <!-- Section 4: Pricing Options (AdCP PR #88) -->
         <h3 style="margin-top: 2rem; border-bottom: 2px solid #007bff; padding-bottom: 0.5rem;">Pricing Options</h3>
@@ -579,190 +649,10 @@ if (appendCheckbox) {
 // Wait for inventory picker to be initialized before accessing it
 let inventoryCache = null;
 
-// ============================================================================
-// Creative Format Size Filtering Functions (Forward Declaration)
-// ============================================================================
-
-/**
- * Helper function to add sizes to inventory cache
- * Eliminates duplicate size extraction code
- * @param {Array} sizes - Array of size objects with width and height properties
- */
-function addSizesToCache(sizes) {
-    if (!sizes || !Array.isArray(sizes)) return;
-
-    sizes.forEach(size => {
-        const sizeKey = `${size.width}x${size.height}`;
-        inventoryCache.extractedSizes.add(sizeKey);
-        inventoryCache.sizeUnitCounts.set(
-            sizeKey,
-            (inventoryCache.sizeUnitCounts.get(sizeKey) || 0) + 1
-        );
-    });
-}
-
-/**
- * Extract all sizes from selected ad units and placements
- * Note: Defined early so it's available in DOMContentLoaded handler
- */
-async function extractSizesFromInventory() {
-    // Safety check - inventory picker must be initialized
-    if (!inventoryCache) {
-        console.warn('Inventory picker not initialized yet');
-        return;
-    }
-
-    // Clear previous sizes
-    inventoryCache.extractedSizes.clear();
-    inventoryCache.sizeUnitCounts.clear();
-
-    // Get selected ad unit and placement IDs
-    const adUnitIds = (document.getElementById('targeted_ad_unit_ids').value || '').split(',').filter(Boolean);
-    const placementIds = (document.getElementById('targeted_placement_ids').value || '').split(',').filter(Boolean);
-
-    // Use the /inventory/sizes API to get sizes for all selected inventory
-    // This is the correct approach with lazy-loading trees — children may not be cached
-    const allIds = [...adUnitIds, ...placementIds];
-    if (allIds.length > 0) {
-        try {
-            const idsParam = allIds.join(',');
-            const response = await fetch(
-                `{{ url_for('inventory.get_inventory_sizes', tenant_id=tenant_id) }}?ids=${encodeURIComponent(idsParam)}`,
-                { credentials: 'same-origin' }
-            );
-            const data = await response.json();
-            if (data.sizes && data.sizes.length > 0) {
-                // Convert "WxH" strings to {width, height} objects for addSizesToCache
-                const sizeObjects = data.sizes.map(s => {
-                    const [w, h] = s.split('x').map(Number);
-                    return { width: w, height: h };
-                });
-                addSizesToCache(sizeObjects);
-            }
-        } catch (error) {
-            console.error('Failed to fetch inventory sizes:', error);
-            showToast('Could not load inventory sizes', 'error');
-        }
-    }
-
-    // Update legacy UI (size chips panel)
-    updateSizeChipsPanel();
-    updateFormatMatchIndicators();
-
-}
-
-/**
- * Update the size chips panel display
- */
-function updateSizeChipsPanel() {
-    const panel = document.getElementById('size-filter-panel');
-
-    // Early return if panel doesn't exist (e.g., when using format template picker instead)
-    if (!panel) return;
-
-    if (!inventoryCache || inventoryCache.extractedSizes.size === 0) {
-        panel.style.display = 'none';
-        return;
-    }
-
-    panel.style.display = 'block';
-
-    // Sort sizes by count (most common first), then alphabetically
-    const sortedSizes = Array.from(inventoryCache.extractedSizes).sort((a, b) => {
-        const countA = inventoryCache.sizeUnitCounts.get(a) || 0;
-        const countB = inventoryCache.sizeUnitCounts.get(b) || 0;
-        if (countB !== countA) return countB - countA;
-        return a.localeCompare(b);
-    });
-
-    const chipsContainer = document.getElementById('size-chips-container');
-    if (!chipsContainer) return;
-
-    chipsContainer.innerHTML = sortedSizes.map(sizeKey => {
-        const count = inventoryCache.sizeUnitCounts.get(sizeKey) || 0;
-        const displaySize = sizeKey.replace('x', '×');
-
-        return `
-            <button type="button" class="size-chip active" data-size="${sizeKey}">
-                <span class="size-label">${displaySize}</span>
-                <span class="unit-count">(${count} ${count === 1 ? 'unit' : 'units'})</span>
-            </button>
-        `;
-    }).join('');
-}
-
-/**
- * Add match indicators to format cards
- */
-function updateFormatMatchIndicators() {
-    const formatCards = document.querySelectorAll('.format-card');
-
-    formatCards.forEach(card => {
-        // Get dimensions from data attribute (most reliable source)
-        const dataDimensions = card.getAttribute('data-dimensions') || '';
-
-        // Also try to extract from format name/label as fallback
-        const formatName = card.querySelector('.format-checkbox')?.value || '';
-        const formatLabel = card.querySelector('strong')?.textContent || '';
-        const allText = `${dataDimensions} ${formatLabel} ${formatName}`;
-
-        // Extract sizes from all available sources
-        const formatSizes = extractSizesFromFormatName(allText);
-
-        // Check if any format size matches inventory sizes
-        const matches = formatSizes.some(size => inventoryCache && inventoryCache.extractedSizes.has(size));
-
-        card.classList.toggle('matches-inventory', matches);
-    });
-
-    // Update the count after adding indicators
-    updateMatchingFormatsCount();
-
-    // Show/hide the "Select All Matching" button
-    const matchingCount = document.querySelectorAll('.format-card.matches-inventory').length;
-    const selectMatchingBtn = document.getElementById('select-matching-formats-btn');
-    if (selectMatchingBtn) {
-        selectMatchingBtn.style.display = matchingCount > 0 ? 'inline-block' : 'none';
-    }
-}
-
-/**
- * Extract size strings from format name (e.g., "Display 300x250" -> ["300x250"])
- */
-function extractSizesFromFormatName(formatText) {
-    const sizes = [];
-    // Match patterns like 300x250, 300×250, 300 x 250
-    const matches = formatText.matchAll(/(\d+)\s*[x×]\s*(\d+)/gi);
-    for (const match of matches) {
-        sizes.push(`${match[1]}x${match[2]}`);
-    }
-    return sizes;
-}
-
-/**
- * Update the count of matching formats
- */
-function updateMatchingFormatsCount() {
-    const matchingCards = document.querySelectorAll('.format-card.matches-inventory');
-    const totalCards = document.querySelectorAll('.format-card').length;
-
-    const countEl = document.getElementById('matching-formats-count');
-    if (countEl) {
-        countEl.textContent = `${matchingCards.length} matching / ${totalCards} total formats`;
-    }
-}
-
 // Initialize inventory cache when inventory picker is ready
 document.addEventListener('DOMContentLoaded', function() {
     if (window.inventoryPicker && window.inventoryPicker.cache) {
         inventoryCache = window.inventoryPicker.cache;
-        inventoryCache.extractedSizes = new Set(); // All unique sizes from selected inventory
-        inventoryCache.sizeUnitCounts = new Map(); // size -> count of units with that size
-
-        // Set up callback for size extraction after inventory selection
-        window.inventoryPicker.setOnApplyCallback(function(selectedIds, type) {
-            extractSizesFromInventory();
-        });
     }
 
     // Handle country selection mutual exclusion
@@ -1122,12 +1012,6 @@ async function removeSelectedItem(containerId, idToRemove) {
     });
 
     updateSelectedDisplay(containerId, selectedNames, newIds);
-
-    // Extract sizes from remaining selected inventory (both ad units and placements)
-    // This ensures format sizes update when items are removed
-    if (typeof extractSizesFromInventory === 'function') {
-        await extractSizesFromInventory();
-    }
 }
 
 // Search is handled by the inventory_picker.html component
@@ -1584,9 +1468,6 @@ function filterGAMFormats() {
                     });
                     updateSelectedDisplay('selected-ad-units', names, adUnitIds);
                     console.log('Populated ad units:', names);
-
-                    // Extract sizes and show formats (same as when applying selection)
-                    extractSizesFromInventory();
                 }
             })
             .catch(error => {
@@ -1631,9 +1512,6 @@ function filterGAMFormats() {
                     updateSelectedDisplay('selected-placements', names, placementIds);
                     console.log('Populated placements:', names);
                     console.log('Populated placement IDs:', placementIds);
-
-                    // Extract sizes and show formats (same as when applying selection)
-                    extractSizesFromInventory();
                 }
             })
             .catch(error => {
