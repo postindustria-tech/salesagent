@@ -595,6 +595,10 @@ ORDER_WAITS_FOR_AD_SERVER_APPROVAL = (
     "account may not approve orders. Approve the order in the ad server. The buy does not deliver until you do."
 )
 
+#: Shown to the seller when a buy on a sandbox account is approved: the simulating adapter
+#: served it, so no order exists in the ad server.
+SANDBOX_BUY_APPROVED = "Media buy approved as a simulated (sandbox) buy. No order was created in the ad server."
+
 
 def flash_media_buy_created(approval: ApprovalResult, message: str) -> None:
     """Tell the user the approval created the order, unless the order still waits in the ad server.

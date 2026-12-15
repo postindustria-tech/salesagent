@@ -14,6 +14,7 @@ from src.admin.utils import (
     require_tenant_access,
 )
 from src.admin.utils.audit_decorator import log_admin_action
+from src.admin.utils.helpers import SANDBOX_BUY_APPROVED
 from src.core.database.database_session import get_db_session
 from src.core.database.models import Context
 from src.core.database.repositories import MediaBuyRepository
@@ -48,6 +49,7 @@ def list_workflows(tenant_id, **kwargs):
         # Get media buys for context
         media_buy_repo = MediaBuyRepository(db, tenant_id)
         media_buys = media_buy_repo.list_all_ordered_by_created()
+        sandbox_buy_ids = media_buy_repo.sandbox_media_buy_ids([mb.media_buy_id for mb in media_buys])
 
         # Build summary stats
         summary = {
@@ -107,6 +109,7 @@ def list_workflows(tenant_id, **kwargs):
             summary=summary,
             workflows=workflows_list,
             media_buys=media_buys,
+            sandbox_buy_ids=sandbox_buy_ids,
             tasks=workflows_list,
             audit_logs=audit_logs,
         )
@@ -217,6 +220,8 @@ def approve_workflow_step(tenant_id, workflow_id, step_id):
                 )
 
                 if media_buy and media_buy.status == "pending_approval":
+                    # Read before the writer runs, as the other reads of this route are.
+                    is_sandbox = media_buy_id in media_buy_repo.sandbox_media_buy_ids([media_buy_id])
                     approval = approve_media_buy_through_writer(media_buy_id, tenant_id, approved_by=user_email)
 
                     if approval.outcome is ApprovalOutcome.HELD_PENDING_CREATIVES:
@@ -226,7 +231,12 @@ def approve_workflow_step(tenant_id, workflow_id, step_id):
                         return jsonify({"success": False, "error": approval.error_msg}), 500
 
                     logger.info(f"[APPROVAL] Media buy {media_buy_id} successfully created in adapter")
-                    flash_media_buy_created(approval, "Workflow step approved and media buy created successfully")
+                    flash_media_buy_created(
+                        approval,
+                        SANDBOX_BUY_APPROVED
+                        if is_sandbox
+                        else "Workflow step approved and media buy created successfully",
+                    )
                 else:
                     logger.warning(
                         f"[APPROVAL] Media buy not executed: media_buy={media_buy is not None}, status={media_buy.status if media_buy else 'N/A'}"
