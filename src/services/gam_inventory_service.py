@@ -506,7 +506,8 @@ class GAMInventoryService:
             if item.id in existing_ids:
                 item_data["id"] = existing_ids[item.id]
                 to_update.append(item_data)
-            else:
+            elif item_data["status"] != "ARCHIVED":
+                # An incremental sync also returns archived items; only rows we already have need them
                 to_insert.append(item_data)
 
             # Flush batch

@@ -1315,7 +1315,6 @@ def get_inventory_sizes(tenant_id):
 
     Query Parameters:
         ids: Comma-separated list of inventory_ids (ad units or placements)
-        profile_id: Inventory profile ID (alternative to ids)
 
     Returns:
         JSON object with unique sizes sorted by width, e.g.:
@@ -1326,35 +1325,7 @@ def get_inventory_sizes(tenant_id):
     """
     try:
         ids_param = request.args.get("ids", "").strip()
-        profile_id = request.args.get("profile_id", "").strip()
-
-        inventory_ids = []
-
-        # Get inventory IDs from profile if provided
-        if profile_id:
-            from src.core.database.models import InventoryProfile
-
-            with get_db_session() as db_session:
-                profile = db_session.scalars(
-                    select(InventoryProfile).filter_by(tenant_id=tenant_id, profile_id=profile_id)
-                ).first()
-
-                if not profile:
-                    return jsonify({"error": "Inventory profile not found"}), 404
-
-                # Extract inventory IDs from profile configuration
-                profile_config = profile.config or {}
-                inventory_ids = profile_config.get("inventory_ids", [])
-                # Also check for ad_units and placements in the config
-                if "ad_units" in profile_config:
-                    inventory_ids.extend(profile_config["ad_units"])
-                if "placements" in profile_config:
-                    inventory_ids.extend(profile_config["placements"])
-
-        # Also parse any directly provided IDs
-        if ids_param:
-            direct_ids = [id.strip() for id in ids_param.split(",") if id.strip()]
-            inventory_ids.extend(direct_ids)
+        inventory_ids = [id.strip() for id in ids_param.split(",") if id.strip()]
 
         if not inventory_ids:
             return jsonify({"sizes": [], "count": 0})

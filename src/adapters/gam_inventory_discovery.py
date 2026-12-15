@@ -34,6 +34,23 @@ class AdUnitStatus(Enum):
     ACTIVE = "ACTIVE"
     INACTIVE = "INACTIVE"
     ARCHIVED = "ARCHIVED"
+    # Not a GAM value: GAM sent no status or one this code does not know. Never offered as active.
+    UNKNOWN = "UNKNOWN"
+
+
+def inventory_statement(since: datetime | None) -> ad_manager.StatementBuilder:
+    """The ad unit and placement query.
+
+    A full sync leaves archived inventory out. An incremental sync asks for everything modified
+    since ``since``, archived included, so a row archived in GAM is updated instead of staying
+    active; the writer skips archived items the tenant never had.
+    """
+    statement_builder = ad_manager.StatementBuilder()
+    if since:
+        # GAM needs a timezone-aware pytz datetime
+        since = pytz.utc.localize(since) if since.tzinfo is None else since.astimezone(pytz.utc)
+        return statement_builder.Where("lastModifiedDateTime > :since").WithBindVariable("since", since)
+    return statement_builder.Where("status != :archived").WithBindVariable("archived", "ARCHIVED")
 
 
 @dataclass
@@ -51,7 +68,8 @@ class AdUnit:
     explicitly_targeted: bool
     has_children: bool
     path: list[str]  # Full path from root
-    sizes: list[dict[str, int]]  # List of {width, height}
+    # {width, height, environment_type: "BROWSER" | "VIDEO_PLAYER" | None, is_aspect_ratio: bool | None}
+    sizes: list[dict[str, Any]]
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for storage."""
@@ -67,7 +85,22 @@ class AdUnit:
         if "adUnitSizes" in gam_ad_unit:
             for size_obj in gam_ad_unit["adUnitSizes"]:
                 if "size" in size_obj:
-                    sizes.append({"width": size_obj["size"]["width"], "height": size_obj["size"]["height"]})
+                    size = size_obj["size"]
+                    sizes.append(
+                        {
+                            "width": size["width"],
+                            "height": size["height"],
+                            # None when GAM did not say: unknown, not a banner
+                            "environment_type": size_obj.get("environmentType"),
+                            "is_aspect_ratio": size.get("isAspectRatio"),
+                        }
+                    )
+
+        try:
+            status = AdUnitStatus(gam_ad_unit.get("status"))
+        except ValueError:
+            logger.warning("Ad unit %s has status %r; stored as UNKNOWN", gam_ad_unit["id"], gam_ad_unit.get("status"))
+            status = AdUnitStatus.UNKNOWN
 
         # Build path from parent path + current name
         path = []
@@ -80,7 +113,7 @@ class AdUnit:
             name=gam_ad_unit["name"],
             ad_unit_code=gam_ad_unit["adUnitCode"],
             parent_id=str(gam_ad_unit.get("parentId")) if gam_ad_unit.get("parentId") else None,
-            status=AdUnitStatus.ACTIVE,  # Default all ad units to active
+            status=status,
             description=gam_ad_unit.get("description"),
             target_window=gam_ad_unit.get("targetWindow"),
             effective_applied_labels=[str(label["labelId"]) for label in gam_ad_unit.get("appliedLabels", [])],
@@ -265,32 +298,13 @@ class GAMInventoryDiscovery:
             since: Optional datetime to fetch only items modified since this time (incremental sync)
 
         Returns:
-            List of discovered ad units (active only - excludes ARCHIVED)
+            List of discovered ad units (see inventory_statement for which statuses)
         """
         logger.info(f"Discovering ad units (incremental={since is not None})")
 
         inventory_service = self.client.GetService("InventoryService")
         discovered_units = []
-
-        # Build statement to query ACTIVE ad units only (excludes ARCHIVED to reduce sync time)
-        statement_builder = ad_manager.StatementBuilder()
-        statement_builder = statement_builder.Where("status != :archived").WithBindVariable("archived", "ARCHIVED")
-
-        # Add incremental sync filter if requested
-        if since:
-            # Ensure timezone-aware datetime for GAM API (use pytz for GAM compatibility)
-            if since.tzinfo is None:
-                since = pytz.utc.localize(since)
-            else:
-                # Convert to pytz timezone if using datetime.timezone.UTC
-                since = since.astimezone(pytz.utc)
-
-            statement_builder = (
-                statement_builder.Where("lastModifiedDateTime > :since AND status != :archived")
-                .WithBindVariable("since", since)
-                .WithBindVariable("archived", "ARCHIVED")
-            )
-            logger.info(f"Incremental sync: fetching ad units modified since {since} (active only)")
+        statement_builder = inventory_statement(since)
 
         # Page through results
         while True:
@@ -320,30 +334,13 @@ class GAMInventoryDiscovery:
             since: Optional datetime to fetch only items modified since this time (incremental sync)
 
         Returns:
-            List of placements (active only - excludes ARCHIVED)
+            List of placements (see inventory_statement for which statuses)
         """
         logger.info(f"Discovering placements (incremental={since is not None})")
 
         placement_service = self.client.GetService("PlacementService")
         discovered_placements = []
-
-        # Filter out ARCHIVED placements
-        statement_builder = ad_manager.StatementBuilder()
-        statement_builder = statement_builder.Where("status != :archived").WithBindVariable("archived", "ARCHIVED")
-
-        if since:
-            # Ensure timezone-aware datetime for GAM API (use pytz for GAM compatibility)
-            if since.tzinfo is None:
-                since = pytz.utc.localize(since)
-            else:
-                # Convert to pytz timezone if using datetime.timezone.UTC
-                since = since.astimezone(pytz.utc)
-
-            statement_builder = (
-                statement_builder.Where("lastModifiedDateTime > :since AND status != :archived")
-                .WithBindVariable("since", since)
-                .WithBindVariable("archived", "ARCHIVED")
-            )
+        statement_builder = inventory_statement(since)
 
         while True:
             response = placement_service.getPlacementsByStatement(statement_builder.ToStatement())
