@@ -2,6 +2,7 @@
 
 import json
 import logging
+from dataclasses import asdict
 
 from flask import Blueprint, jsonify, render_template, request, session
 from sqlalchemy import String, func, or_, select
@@ -12,11 +13,12 @@ from src.core.config import get_settings
 from src.core.database.database_session import get_db_session
 from src.core.database.models import GAMInventory, GAMOrder, MediaBuy, Tenant
 from src.core.database.repositories.principal import PrincipalRepository
-from src.core.database.repositories.uow import GAMInventoryUoW
+from src.core.database.repositories.uow import GAMInventoryUoW, TenantConfigUoW
 from src.services.format_declarations import (
     draft_format_declarations,
     inventory_sizes,
     read_creative_catalogue,
+    suggest_product_fields,
 )
 
 logger = logging.getLogger(__name__)
@@ -1391,8 +1393,9 @@ def get_format_declarations(tenant_id):
 
     Returns:
         JSON with ``format_options`` (the declarations), ``text`` (them as the form's
-        textarea takes them), ``skipped`` (sizes left out, each with a reason) and
-        ``warnings``; or ``error`` when there is nothing to draft from.
+        textarea takes them), ``skipped`` (sizes left out, each with a reason),
+        ``warnings`` and ``suggestions`` (name, description, channels and measurement
+        provider for the form's empty fields); or ``error`` when there is nothing to draft from.
     """
     inventory_ids = [id.strip() for id in request.args.get("ids", "").split(",") if id.strip()]
     if not inventory_ids:
@@ -1402,6 +1405,11 @@ def get_format_declarations(tenant_id):
         assert uow.inventory is not None
         items = uow.inventory.with_placement_ad_units(inventory_ids)
         sizes = [size for item in items for size in inventory_sizes(item.inventory_metadata)]
+        selection = [
+            (item.inventory_type, item.name or item.inventory_id)
+            for item in items
+            if item.inventory_id in inventory_ids
+        ]
     if not items:
         return jsonify({"error": "The selected ad units and placements are not in the synced inventory. Sync it."}), 422
     if not sizes:
@@ -1414,11 +1422,16 @@ def get_format_declarations(tenant_id):
 
     catalogue, catalogue_complete = read_creative_catalogue(tenant_id)
     draft = draft_format_declarations(sizes, catalogue, catalogue_complete=catalogue_complete)
+    with TenantConfigUoW(tenant_id) as tenant_uow:
+        assert tenant_uow.tenant_config is not None
+        tenant = tenant_uow.tenant_config.get_tenant()
+        measurement_provider = ((tenant.measurement_providers if tenant else None) or {}).get("default")
     return jsonify(
         {
             "format_options": draft.declarations,
             "text": draft.text,
             "skipped": [{"size": skipped.size, "reason": skipped.reason} for skipped in draft.skipped],
             "warnings": draft.warnings,
+            "suggestions": asdict(suggest_product_fields(selection, draft, measurement_provider)),
         }
     )

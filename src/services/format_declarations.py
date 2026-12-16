@@ -1,9 +1,11 @@
 """Draft ``format_options`` for a GAM product from the sizes of its synced ad units.
 
-The admin form's "Generate formats" button calls this. It writes what an operator would
-otherwise type by hand: one ``image`` declaration per banner size, with a ``v1_format_ref``
-only where one of the tenant's creative agents really lists an image format for that size.
-The operator reviews the text before saving, and the form's own parser checks it then.
+The GAM product form calls this when an inventory selection is applied, and from its "Fill
+the form" button. It writes what an operator would otherwise type by hand: one ``image``
+declaration per banner size, with a ``v1_format_ref`` only where one of the tenant's creative
+agents really lists an image format for that size, and a name, description and channels
+for the product. The operator reviews them before saving, and the form's own parser checks
+the declarations then.
 
 GAM records, per ad unit size, whether it belongs to a browser or a video player
 (``AdUnitSize.environmentType``) and whether it is an aspect ratio (``Size.isAspectRatio``).
@@ -16,13 +18,16 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from adcp.exceptions import ADCPError
+from sqlalchemy import String
 
 from src.core.creative_agent_registry import get_creative_agent_registry
+from src.core.database.models import Product
 from src.core.format_resolver import canonical_projection, format_reference
 from src.core.format_satisfaction import declaration_narrows
 from src.core.schemas import Format
@@ -66,6 +71,21 @@ class FormatDeclarationDraft:
     def text(self) -> str:
         """The declarations as the form's ``format_options`` textarea takes them; empty when there are none."""
         return json.dumps(self.declarations, indent=2) if self.declarations else ""
+
+
+@dataclass(frozen=True)
+class ProductSuggestions:
+    """Values the product form may fill from the selected inventory; the page fills only empty fields."""
+
+    name: str
+    description: str
+    channels: list[str]
+    delivery_measurement_provider: str | None
+
+
+#: The product name column's length, read from the model so the two cannot drift.
+_PRODUCT_NAME_LENGTH = cast(int, cast(String, Product.__table__.c.name.type).length)
+_NAMES_SHOWN = 3
 
 
 def inventory_sizes(metadata: Any) -> list[InventorySize]:
@@ -233,3 +253,47 @@ def _states_other_size(image: Any, width: int, height: int) -> bool:
     requirements = getattr(image, "requirements", None)
     stated = (getattr(requirements, "width", None), getattr(requirements, "height", None))
     return stated not in {(None, None), (width, height)}
+
+
+def suggest_product_fields(
+    selection: Sequence[tuple[str, str]], draft: FormatDeclarationDraft, measurement_provider: str | None
+) -> ProductSuggestions:
+    """Name, description and channels for a product sold on *selection*, as ``(inventory_type, name)`` pairs.
+
+    The name lists the selected names in alphabetical order, at most three and then
+    "and N more", within the product name column. The description names one item or counts
+    several, and calls the product a banner product only when *draft* declares a banner size.
+    """
+    names = sorted({name for _, name in selection}, key=lambda name: (name.casefold(), name))
+    sizes = [f"{d['params']['width']}x{d['params']['height']}" for d in draft.declarations]
+    if len(selection) == 1:
+        kind, name = selection[0]
+        where = f"the {_kind_label(kind)} {name}"
+    else:
+        counts = Counter(kind for kind, _ in selection)
+        where = " and ".join(f"{count} {_kind_label(kind, count)}" for kind, count in sorted(counts.items()))
+    return ProductSuggestions(
+        name=_product_name(names),
+        description=f"Banner ads in {where}, at {_and_list(sizes)}." if sizes else f"Ads in {where}.",
+        channels=["display"] if sizes else [],
+        delivery_measurement_provider=measurement_provider or None,
+    )
+
+
+def _product_name(names: list[str]) -> str:
+    for shown in range(min(len(names), _NAMES_SHOWN), 0, -1):
+        rest = len(names) - shown
+        name = ", ".join(names[:shown]) + (f" and {rest} more" if rest else "")
+        if len(name) <= _PRODUCT_NAME_LENGTH:
+            return name
+    suffix = f" and {len(names) - 1} more"
+    return names[0][: _PRODUCT_NAME_LENGTH - len(suffix) - 1] + "\u2026" + suffix
+
+
+def _kind_label(inventory_type: str, count: int = 1) -> str:
+    label = inventory_type.replace("_", " ")  # "ad_unit" -> "ad unit"
+    return label if count == 1 else f"{label}s"
+
+
+def _and_list(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
