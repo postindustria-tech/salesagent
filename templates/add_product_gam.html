@@ -367,21 +367,26 @@ Target users based on local weather conditions for maximum relevance.</div>
             {% include 'components/format_options_editor.html' %}
             <div class="form-group">
                 <button type="button" id="generate-formats-btn" class="btn btn-secondary" {% if not inventory_synced %}disabled{% endif %}>
-                    Generate formats from the selected ad units and placements
+                    Fill the form from the selected ad units and placements
                 </button>
                 <small style="display: block; color: #666;">
-                    Writes one image declaration per banner size of the selected inventory. Review the text before saving.
+                    Runs on its own when you apply a selection. Fills the empty name, description, channels and
+                    measurement provider, and writes one image declaration per banner size. Text already in a field is kept;
+                    this button replaces the format declarations only after you confirm. Review everything before saving.
                 </small>
                 <div id="generate-formats-status" role="status" style="margin-top: 0.5rem; font-size: 0.85rem;"></div>
             </div>
         </div><!-- end creative-formats-section -->
 
 <script>
-// "Generate formats": fill format_options from the sizes of the selected GAM inventory.
+// Fill the product form from the selected GAM inventory: when a selection is applied in the
+// inventory picker (automatic: only empty fields, no dialog) and from the button (also only
+// empty fields, but a non-empty format box is replaced after a confirmation).
 (function () {
     const button = document.getElementById('generate-formats-btn');
     const status = document.getElementById('generate-formats-status');
     const url = {{ url_for('inventory.get_format_declarations', tenant_id=tenant_id) | tojson }};
+    let latestRequest = 0;  // only the newest request's answer is applied, so quick repeats are harmless
 
     function show(lines, isError) {
         status.replaceChildren(...lines.map(line => {
@@ -392,47 +397,95 @@ Target users based on local weather conditions for maximum relevance.</div>
         status.style.color = isError ? '#b00020' : '#555';
     }
 
-    button.addEventListener('click', async function () {
-        if (button.disabled) return;  // a second click while a request runs does nothing
+    // Sets an empty text field or a multi-select with nothing selected; returns whether it did.
+    function fillIfEmpty(fieldId, value) {
+        const field = document.getElementById(fieldId);
+        if (!field || !value || (Array.isArray(value) && value.length === 0)) return false;
+        if (field.multiple) {
+            if (field.selectedOptions.length > 0) return false;
+            Array.from(field.options).forEach(option => { option.selected = value.includes(option.value); });
+            return field.selectedOptions.length > 0;
+        }
+        if (field.value.trim()) return false;
+        field.value = value;
+        return true;
+    }
+
+    async function fillFromInventory(automatic) {
         const ids = ['targeted_ad_unit_ids', 'targeted_placement_ids']
             .flatMap(fieldId => (document.getElementById(fieldId).value || '').split(','))
             .map(id => id.trim())
             .filter(Boolean);
+        const thisRequest = ++latestRequest;
         if (ids.length === 0) {
-            show(['Select ad units or placements first.'], true);
+            button.disabled = {{ 'false' if inventory_synced else 'true' }};
+            if (!automatic) show(['Select ad units or placements first.'], true);
             return;
         }
         button.disabled = true;
-        show(['Generating...'], false);
+        show(['Reading the selected inventory...'], false);
         try {
             const response = await fetch(`${url}?ids=${encodeURIComponent(ids.join(','))}`, { credentials: 'same-origin' });
             const data = await response.json().catch(() => ({}));
+            if (thisRequest !== latestRequest) return;  // a newer selection or click took over
             if (!response.ok) {
-                show([data.error || `Could not generate formats (HTTP ${response.status}).`], true);
+                show([data.error || `Could not read the selected inventory (HTTP ${response.status}).`], true);
                 return;
             }
-            const notes = [
-                ...(data.skipped || []).map(skipped => `Skipped ${skipped.size}: ${skipped.reason}`),
-                ...(data.warnings || []),
-            ];
-            if (!data.text) {
-                show(['No banner size to declare.', ...notes], true);
-                return;
-            }
+            const suggestions = data.suggestions || {};
+            const filled = [];
+            const kept = [];
+            [
+                ['name', 'Product Name', suggestions.name],
+                ['description', 'Description', suggestions.description],
+                ['channels', 'Advertising Channels', suggestions.channels],
+                ['delivery_measurement_provider', 'Delivery Measurement Provider', suggestions.delivery_measurement_provider],
+            ].forEach(([fieldId, label, value]) => {
+                if (fillIfEmpty(fieldId, value)) filled.push(label);
+                else if (value && value.length) kept.push(label);
+            });
+
             const textarea = document.getElementById('format_options');
             const current = textarea.value.trim();
-            if (current && current !== data.text.trim()
-                && !window.confirm('Replace the format declarations already in the box with the generated ones?')) {
-                show(['Nothing was changed.', ...notes], false);
-                return;
+            let formatsNote = null;
+            if (!data.text) {
+                formatsNote = 'No banner size to declare, so the format declarations were not written.';
+            } else if (!current) {
+                textarea.value = data.text;
+                filled.push(`Format declarations (${data.format_options.length})`);
+            } else if (current === data.text.trim()) {
+                // already what the selection gives: nothing to write
+            } else if (automatic) {
+                kept.push('Format declarations');
+                formatsNote = 'The format box already had text; use the button above to replace it.';
+            } else if (window.confirm('Replace the format declarations already in the box with the generated ones?')) {
+                textarea.value = data.text;
+                filled.push(`Format declarations (${data.format_options.length}, replaced)`);
+            } else {
+                kept.push('Format declarations');
             }
-            textarea.value = data.text;
-            show([`Wrote ${data.format_options.length} declaration(s). Review them before saving.`, ...notes], false);
+
+            show([
+                filled.length ? `Filled: ${filled.join(', ')}. Review before saving.` : 'No empty field to fill.',
+                ...(kept.length ? [`Kept as they were: ${kept.join(', ')}.`] : []),
+                ...(formatsNote ? [formatsNote] : []),
+                'Still to complete: Pricing Options, Publisher Properties, and Allowed Principals if not every advertiser may buy it.',
+                ...(data.skipped || []).map(skipped => `Skipped ${skipped.size}: ${skipped.reason}`),
+                ...(data.warnings || []),
+            ], false);
         } catch (error) {
-            show([`Could not generate formats: ${error.message}`], true);
+            if (thisRequest === latestRequest) show([`Could not read the selected inventory: ${error.message}`], true);
         } finally {
-            button.disabled = {{ 'false' if inventory_synced else 'true' }};
+            if (thisRequest === latestRequest) button.disabled = {{ 'false' if inventory_synced else 'true' }};
         }
+    }
+
+    button.addEventListener('click', function () {
+        if (!button.disabled) fillFromInventory(false);  // a second click while a request runs does nothing
+    });
+    // The inventory picker is included further down the page, so hook it once the page is parsed.
+    document.addEventListener('DOMContentLoaded', function () {
+        if (window.inventoryPicker) window.inventoryPicker.setOnApplyCallback(() => fillFromInventory(true));
     });
 })();
 </script>

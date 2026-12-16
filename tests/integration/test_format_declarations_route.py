@@ -40,16 +40,22 @@ def member_client(admin_client, own_tenant, gam_oauth_configured):
     return admin_client
 
 
-def _ad_unit(tenant, inventory_id: str, *sizes: dict) -> None:
-    GAMInventoryFactory(tenant=tenant, inventory_id=inventory_id, inventory_metadata={"sizes": list(sizes)})
+def _ad_unit(tenant, inventory_id: str, *sizes: dict, name: str | None = None) -> None:
+    GAMInventoryFactory(
+        tenant=tenant,
+        inventory_id=inventory_id,
+        inventory_metadata={"sizes": list(sizes)},
+        **({"name": name} if name else {}),
+    )
 
 
-def _placement(tenant, inventory_id: str, ad_unit_ids: list[str]) -> None:
+def _placement(tenant, inventory_id: str, ad_unit_ids: list[str], name: str | None = None) -> None:
     GAMInventoryFactory(
         tenant=tenant,
         inventory_type="placement",
         inventory_id=inventory_id,
         inventory_metadata={"ad_unit_ids": ad_unit_ids},
+        **({"name": name} if name else {}),
     )
 
 
@@ -85,6 +91,42 @@ def test_selected_ad_units_and_placements_give_declarations_the_form_accepts(mem
     assert _parse_authored_format_options(body["text"]) == body["format_options"]
     assert [skipped["size"] for skipped in body["skipped"]] == ["1x1"]
     assert any("728x90" in warning for warning in body["warnings"])
+
+
+def test_the_selection_suggests_the_products_name_description_channels_and_measurement(
+    member_client, own_tenant, bound_factory_session
+):
+    """Only the selected rows name the product; a placement's ad units give sizes, not names."""
+    own_tenant.measurement_providers = {"providers": ["Publisher Ad Server"], "default": "Publisher Ad Server"}
+    bound_factory_session.commit()
+    _ad_unit(own_tenant, "au_mrec", _browser(300, 250), name="Homepage Top")
+    _ad_unit(own_tenant, "au_leader", _browser(728, 90), name="Leaderboard")
+    _placement(own_tenant, "pl_sports", ["au_leader"], name="Sports")
+
+    response = _draft(member_client, own_tenant.tenant_id, "au_mrec,pl_sports")
+
+    assert response.status_code == 200
+    assert response.get_json()["suggestions"] == {
+        "name": "Homepage Top, Sports",
+        "description": "Banner ads in 1 ad unit and 1 placement, at 300x250 and 728x90.",
+        "channels": ["display"],
+        "delivery_measurement_provider": "Publisher Ad Server",
+    }
+
+
+def test_a_video_only_selection_is_named_without_formats_or_channels(member_client, own_tenant):
+    video = {"width": 640, "height": 480, "environment_type": "VIDEO_PLAYER", "is_aspect_ratio": False}
+    _ad_unit(own_tenant, "au_preroll", video, name="Pre-roll")
+
+    body = _draft(member_client, own_tenant.tenant_id, "au_preroll").get_json()
+
+    assert (body["format_options"], body["text"]) == ([], "")
+    assert body["suggestions"] == {
+        "name": "Pre-roll",
+        "description": "Ads in the ad unit Pre-roll.",
+        "channels": [],
+        "delivery_measurement_provider": None,
+    }
 
 
 def test_another_tenants_inventory_is_never_read(member_client, own_tenant, other_tenant):
@@ -159,4 +201,7 @@ def test_the_button_is_on_the_gam_product_forms_only(authenticated_admin_session
     for page in pages:
         html = page.get_data(as_text=True)
         assert ('id="generate-formats-btn"' in html) is expected
+        assert ("Fill the form from the selected ad units and placements" in html) is expected
+        # the form fills itself when a selection is applied in the inventory picker
+        assert ("window.inventoryPicker.setOnApplyCallback(" in html) is expected
         assert (f"/api/tenant/{tenant.tenant_id}/inventory/format-declarations" in html) is expected

@@ -11,7 +11,13 @@ import pytest
 
 from src.admin.blueprints.products import _parse_authored_format_options
 from src.core.format_cache import load_reference_formats
-from src.services.format_declarations import InventorySize, draft_format_declarations, inventory_sizes
+from src.services.format_declarations import (
+    InventorySize,
+    ProductSuggestions,
+    draft_format_declarations,
+    inventory_sizes,
+    suggest_product_fields,
+)
 
 REFERENCE = load_reference_formats()
 REFERENCE_AGENT = str(next(fmt for fmt in REFERENCE if fmt.format_id.id == "display_image").format_id.agent_url)
@@ -150,3 +156,75 @@ class TestSkippedSizes:
 
         assert _sizes_of(draft) == [(300, 250)]
         assert any("300x250" in warning and "environment" in warning for warning in draft.warnings)
+
+
+class TestProductSuggestions:
+    """Name, description, channels and measurement provider suggested from the selection."""
+
+    BANNERS = draft_format_declarations([_banner(728, 90), _banner(300, 250)], [])
+
+    def test_one_placement(self):
+        suggestions = suggest_product_fields([("placement", "Sports")], self.BANNERS, "Publisher Ad Server")
+
+        assert suggestions == ProductSuggestions(
+            name="Sports",
+            description="Banner ads in the placement Sports, at 300x250 and 728x90.",
+            channels=["display"],
+            delivery_measurement_provider="Publisher Ad Server",
+        )
+
+    def test_one_ad_unit(self):
+        draft = draft_format_declarations([_banner(300, 250)], [])
+
+        suggestions = suggest_product_fields([("ad_unit", "Homepage Top")], draft, None)
+
+        assert suggestions.name == "Homepage Top"
+        assert suggestions.description == "Banner ads in the ad unit Homepage Top, at 300x250."
+        assert suggestions.channels == ["display"]
+        assert suggestions.delivery_measurement_provider is None
+
+    def test_several_items_are_named_in_name_order_up_to_three_and_counted_in_the_description(self):
+        draft = draft_format_declarations([_banner(728, 90), _banner(300, 600), _banner(300, 250)], [])
+        selection = [
+            ("ad_unit", "homepage top"),
+            ("placement", "Sports"),
+            ("ad_unit", "Article Sidebar"),
+            ("ad_unit", "Footer"),
+            ("ad_unit", "Footer"),  # the same name twice is named once
+        ]
+
+        suggestions = suggest_product_fields(selection, draft, None)
+
+        assert suggestions.name == "Article Sidebar, Footer, homepage top and 1 more"
+        assert suggestions.description == "Banner ads in 4 ad units and 1 placement, at 300x250, 300x600 and 728x90."
+
+    def test_two_items_are_both_named(self):
+        suggestions = suggest_product_fields([("ad_unit", "B"), ("ad_unit", "A")], self.BANNERS, None)
+
+        assert suggestions.name == "A, B"
+        assert suggestions.description.startswith("Banner ads in 2 ad units, at ")
+
+    def test_long_names_are_dropped_from_the_list_to_fit_the_name_column(self):
+        first, second = "A" * 150, "B" * 150
+
+        suggestions = suggest_product_fields([("ad_unit", second), ("ad_unit", first)], self.BANNERS, None)
+
+        assert suggestions.name == f"{first} and 1 more"
+
+    def test_a_name_that_alone_overflows_with_the_count_is_cut(self):
+        longest = "A" * 200
+
+        suggestions = suggest_product_fields([("ad_unit", longest), ("ad_unit", "B")], self.BANNERS, None)
+
+        assert len(suggestions.name) == 200
+        assert suggestions.name == "A" * 188 + "… and 1 more"
+
+    def test_video_only_selection_is_named_but_not_described_as_banners(self):
+        draft = draft_format_declarations([_banner(640, 480, "VIDEO_PLAYER")], [])
+
+        suggestions = suggest_product_fields([("ad_unit", "Pre-roll")], draft, "Publisher Ad Server")
+
+        assert suggestions.name == "Pre-roll"
+        assert suggestions.description == "Ads in the ad unit Pre-roll."
+        assert suggestions.channels == []
+        assert suggestions.delivery_measurement_provider == "Publisher Ad Server"
