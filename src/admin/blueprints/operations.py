@@ -236,8 +236,9 @@ def media_buy_detail(tenant_id, media_buy_id):
                 from src.core.schemas import ReportingPeriod
 
                 if owner:
-                    # The operator view acts as the buy's owner, resolved above.
-                    adapter = get_adapter(owner)
+                    # The operator view acts as the buy's owner, resolved above, on the
+                    # buy's account: a sandbox buy never reaches the live ad server.
+                    adapter = get_adapter(owner, sandbox=is_sandbox)
 
                     # Calculate date range (last 7 days or campaign duration) - always use UTC
                     end_date = datetime.now(UTC)
@@ -254,8 +255,15 @@ def media_buy_detail(tenant_id, media_buy_id):
                     reporting_period = ReportingPeriod(start=start_date, end=end_date)
 
                     # Fetch delivery metrics from adapter
+                    from src.core.tools._media_buy_status import resolve_canonical_status
+                    from src.core.tools.media_buy_delivery import booked_buy
+
+                    now = datetime.now(UTC)
                     delivery_response = adapter.get_media_buy_delivery(
-                        media_buy_id=media_buy_id, date_range=reporting_period, today=datetime.now(UTC)
+                        media_buy_id=media_buy_id,
+                        date_range=reporting_period,
+                        today=now,
+                        booked=booked_buy(media_buy, media_packages, resolve_canonical_status(media_buy, now.date())),
                     )
 
                     delivery_metrics = {
