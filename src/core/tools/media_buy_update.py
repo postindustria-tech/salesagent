@@ -788,7 +788,7 @@ def _verify_principal(
     identity: "ResolvedIdentity",
     repo: MediaBuyRepository,
 ) -> None:
-    """Verify that the principal from identity owns the media buy.
+    """Verify that the principal from identity owns the media buy, on the account the request names.
 
     OWNERSHIP ONLY. It does not check whether there IS a principal, and must not: the
     parameter is a ``ResolvedIdentity``, whose ``principal`` is a required field, so the
@@ -803,7 +803,8 @@ def _verify_principal(
         repo: Tenant-scoped MediaBuyRepository for DB lookups
 
     Raises:
-        AdCPMediaBuyNotFoundError: Media buy not found, or owned by another principal
+        AdCPMediaBuyNotFoundError: Media buy not found, owned by another principal, or a
+            buy of another account than the one the request names
     """
     principal_id = identity.principal.principal_id
     tenant = identity.tenant
@@ -824,6 +825,15 @@ def _verify_principal(
         # "the body MUST NOT distinguish 'unauthorized' from 'not found'", and
         # enums/error-code.json MEDIA_BUY_NOT_FOUND covers a buy "not accessible to the
         # requesting agent". Same class and details as get_by_id_or_raise above.
+        raise AdCPMediaBuyNotFoundError(details=EntityRefDetails(media_buy_id=media_buy_id))
+
+    # The account the request names scopes the buy, as it scopes get_media_buys. It also
+    # decides sandbox mode for the whole request (sandbox.mdx: "Once a request references a
+    # sandbox account, the entire request is treated as sandbox"), so a buy of another
+    # account would be changed here while the ad server that holds it is never told, or an
+    # ad server would be sent ids it never booked. The resolver turns both reference forms
+    # (account_id, and brand + operator + sandbox) into one account on the identity.
+    if identity.account is not None and media_buy.account_id != identity.account.account_id:
         raise AdCPMediaBuyNotFoundError(details=EntityRefDetails(media_buy_id=media_buy_id))
 
 
