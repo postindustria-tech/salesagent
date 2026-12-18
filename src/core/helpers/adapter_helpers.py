@@ -343,7 +343,9 @@ def _simulating_adapter_config(config_row: DBAdapterConfig) -> dict[str, object]
     }
 
 
-def get_adapter(identity: ResolvedIdentity) -> MockAdServerAdapter | GoogleAdManager | Kevel | TritonDigital:
+def get_adapter(
+    identity: ResolvedIdentity, *, sandbox: bool = False
+) -> MockAdServerAdapter | GoogleAdManager | Kevel | TritonDigital:
     """The ad-server adapter that acts for *identity*.
 
     The tenant decides which ad server answers and with what configuration; the
@@ -378,6 +380,13 @@ def get_adapter(identity: ResolvedIdentity) -> MockAdServerAdapter | GoogleAdMan
     An identity carrying NO account is unchanged: the tenant's configured adapter
     answers. That is the only honest reading — a sandbox account is a thing the
     request named, and a request that named none made no such claim.
+
+    *sandbox* asks for the simulating adapter for work on a sandbox account the request
+    did not name: a read that names no account spans all of the caller's accounts
+    (get-media-buy-delivery-request.json ``account``: "When omitted, returns data across
+    all accessible accounts"), so a buy stored on a sandbox account is answered by this
+    adapter whatever the request named. It can only add the sandbox answer, never remove
+    it from an identity that is in sandbox.
     """
     principal = identity.principal
     tenant = identity.tenant
@@ -396,20 +405,13 @@ def get_adapter(identity: ResolvedIdentity) -> MockAdServerAdapter | GoogleAdMan
     # A SANDBOX account never reaches a live ad server. Returned HERE, before the
     # live config assembly below reads a credential and before any live client is
     # constructed, so the live branches are unreachable for it rather than guarded.
-    if identity.in_sandbox:
+    if identity.in_sandbox or sandbox:
         logger.info(
-            "[ADAPTER_SELECT] the request names a sandbox account: answering with the "
+            "[ADAPTER_SELECT] a sandbox account: answering with the "
             "simulating adapter instead of the tenant's configured %r",
             selected_adapter,
         )
-        # LOUDLY, rather than inventing a posture. Every production path that creates a
-        # tenant writes its ``adapter_config`` row, so reaching this with none is a
-        # misconfigured tenant and not a case to accommodate — the ``True`` default that
-        # stood here fabricated an approval posture for impossible state and diverged from
-        # the non-sandbox branch's answer for the same absent row (salesagent-6d07f).
-        if config_row is None:
-            raise AdCPConfigurationError(internal_detail=ValueError(f"tenant {tenant_id} has no adapter_config row"))
-        return _mock_adapter(_simulating_adapter_config(config_row), principal, tenant)
+        return simulating_adapter(identity, config_row)
 
     adapter_config: dict[str, object] = {"enabled": True}
     if config_row:
@@ -499,6 +501,25 @@ def get_adapter(identity: ResolvedIdentity) -> MockAdServerAdapter | GoogleAdMan
     else:
         # Default to mock for unsupported adapters
         return _mock_adapter(adapter_config, principal, tenant)
+
+
+def simulating_adapter(identity: ResolvedIdentity, config_row: DBAdapterConfig | None) -> MockAdServerAdapter:
+    """The simulating adapter that answers for a sandbox account, from the *config_row* the caller read.
+
+    Opens no session, so a caller already inside a unit of work can build it there from a
+    row it read before opening the unit.
+
+    *config_row* None raises LOUDLY, rather than inventing a posture. Every production path
+    that creates a tenant writes its ``adapter_config`` row, so reaching this with none is a
+    misconfigured tenant and not a case to accommodate — the ``True`` default that stood here
+    fabricated an approval posture for impossible state and diverged from the non-sandbox
+    branch's answer for the same absent row (salesagent-6d07f).
+    """
+    if config_row is None:
+        raise AdCPConfigurationError(
+            internal_detail=ValueError(f"tenant {identity.tenant.tenant_id} has no adapter_config row")
+        )
+    return _mock_adapter(_simulating_adapter_config(config_row), identity.principal, identity.tenant)
 
 
 def _mock_adapter(

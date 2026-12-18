@@ -177,6 +177,7 @@ class DeliveryPollEnv(GamSellerMixin, DeliveryDispatchMixin, DeliveryPollMixin, 
         advertiser_id: str,
         impressions: int | None = None,
         spend: float | None = None,
+        clicks: int = 0,
         job_status: str = "COMPLETED",
     ) -> None:
         """Make the tenant a GAM seller whose network reports for the buyer's *advertiser_id*.
@@ -196,6 +197,7 @@ class DeliveryPollEnv(GamSellerMixin, DeliveryDispatchMixin, DeliveryPollMixin, 
                     line_item_id=self.GAM_REPORTED_LINE_ITEM_ID,
                     impressions=impressions,
                     spend=spend,
+                    clicks=clicks,
                 )
             )
         self.serve_gam_report_rows(rows, job_status=job_status)

@@ -2156,26 +2156,16 @@ class TestStartTimeFallbackForStatus:
 
 
 def _report_through_mock_ad_server(env, monkeypatch, buy) -> None:
-    """Report *buy* through the real MockAdServer, which holds the buy as its own create left it.
+    """Report *buy* through the real MockAdServer, as a process that did not create it.
 
-    The adapter keeps a created buy in memory (``MockAdServer._media_buys``) and simulates
-    delivery from that record's budget and flight, read at the time the caller names.
+    The adapter simulates delivery from the buy as the seller stored it -- its flight and its
+    packages' budgets and prices -- read at the time the caller names. Its in-memory record of
+    the buys this process created is emptied, so nothing of it can stand in for the store.
     """
     from src.adapters.mock_ad_server import MockAdServer
     from src.core.schemas import Principal
 
-    monkeypatch.setitem(
-        MockAdServer._media_buys,
-        buy.media_buy_id,
-        {
-            "id": buy.media_buy_id,
-            "total_budget": float(buy.budget),
-            "start_time": datetime.combine(buy.start_date, datetime.min.time(), tzinfo=UTC),
-            "end_time": datetime.combine(buy.end_date + timedelta(days=1), datetime.min.time(), tzinfo=UTC),
-            "packages": [],
-            "test_scenario": None,
-        },
-    )
+    monkeypatch.setattr(MockAdServer, "_media_buys", {})
     env.mock["adapter"].return_value = MockAdServer(
         config={},
         principal=Principal(principal_id=buy.principal_id, name="Mock Buyer", platform_mappings={}),
@@ -2225,8 +2215,9 @@ class TestSimulatedDeliveryStopsAtNow:
     def test_past_period_of_ended_buy_is_simulated_to_the_period_end(self, integration_db, monkeypatch):
         """The control: a period that ended before now is simulated to its own end, not to now.
 
-        The first half of an ended flight carries about half the budget (the simulation
-        varies daily pacing by 0.8 to 1.2). Simulated to now, it would carry all of it.
+        The first half of an ended flight carries about half of what its one package (budget
+        5000.00, the factory's) delivers over the flight, which is 95% to 99% of that budget.
+        Simulated to now, it would carry all of it.
         """
         from tests.factories import MediaBuyFactory, PrincipalFactory, TenantFactory
         from tests.harness import DeliveryPollEnv
@@ -2254,4 +2245,4 @@ class TestSimulatedDeliveryStopsAtNow:
             assert response.errors is None, response.errors
             delivery = response.media_buy_deliveries[0]
             assert delivery.status == "completed"
-            assert 4000.0 <= delivery.totals.spend <= 6000.0
+            assert 0.45 * 5000.0 <= delivery.totals.spend <= 0.5 * 5000.0

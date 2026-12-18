@@ -1,7 +1,7 @@
 """Unit coverage for the Mock adapter's server-side delivery seeding (#1418).
 
 The adapter reads a per-(tenant, media_buy) row FIRST and returns it verbatim;
-absent a row its existing in-memory / fallback behavior is unchanged. These
+absent a row it simulates from the stored buy it is handed. These
 tests mock ``get_db_session`` (unit convention) and assert the read short-circuit
 plus the payload roundtrip; the real-Postgres path is covered in
 ``tests/integration/test_delivery_simulation_config.py``.
@@ -94,7 +94,7 @@ class TestDeliverySimulationRead:
         assert result.by_package[0].impressions == 5000
 
     def test_row_absent_falls_through_to_legacy_behavior(self):
-        """No seeded row -> existing fallback path runs (random fill, empty by_package)."""
+        """No seeded row and no stored buy handed over -> nothing to simulate, empty by_package."""
         adapter = _adapter()
         adapter._media_buys = {}
 
@@ -106,7 +106,7 @@ class TestDeliverySimulationRead:
                 today,
             )
 
-        # Legacy fallback returns a valid response with random impressions and no packages.
+        # Without the stored buy (``booked``) there is nothing to simulate: a valid, empty response.
         assert result.media_buy_id == "mb_unseeded"
         assert result.by_package == []
         assert result.totals.impressions >= 0

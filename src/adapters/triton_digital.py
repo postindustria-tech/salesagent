@@ -9,6 +9,7 @@ from src.adapters.base import (
     AdapterCreateResult,
     AdapterUpdateResult,
     AdServerAdapter,
+    BookedBuy,
     CreativeEngineAdapter,
 )
 from src.adapters.constants import require_supported_update_action
@@ -324,7 +325,7 @@ class TritonDigital(AdServerAdapter):
             return CheckMediaBuyStatusResponse(media_buy_id=media_buy_id, status="unknown")
 
     def get_media_buy_delivery(
-        self, media_buy_id: str, date_range: ReportingPeriod, today: datetime
+        self, media_buy_id: str, date_range: ReportingPeriod, today: datetime, *, booked: BookedBuy | None = None
     ) -> AdapterGetMediaBuyDeliveryResponse:
         """Runs and parses a delivery report from the Triton TAP API."""
         self.log(
@@ -392,8 +393,9 @@ class TritonDigital(AdServerAdapter):
                 totals=DeliveryTotals(
                     impressions=total_impressions,
                     spend=total_spend,
-                    clicks=0,
-                    ctr=0.0,
+                    # The report reads no click column, so clicks are not reported, not zero.
+                    clicks=None,
+                    ctr=None,
                     completed_views=0,
                     completion_rate=0.0,
                 ),
