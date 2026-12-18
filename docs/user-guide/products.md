@@ -29,9 +29,10 @@ display product: one site, one ad unit, one banner size and one fixed price. The
 
 ### Before you start
 
-You need the manager or admin role on the tenant. A viewer can open the form, but the save
-is refused with "Your role does not allow this". See
-[Tenant users](../security.md#tenant-users) for the roles.
+You need the manager or admin role on the tenant, or a super admin sign-in. A viewer can
+open the form, but the save is refused: the browser shows a plain **Forbidden** page in place
+of the form, and what you entered is lost. See [Tenant users](../security.md#tenant-users) for
+the roles.
 
 Have these values ready. The form keeps no draft, so what you enter is lost when you leave
 the page.
@@ -84,8 +85,8 @@ Leave the next section, **Dynamic Products (Signals-Based)**, as it is. It is of
 1. Choose **Select by Property IDs**.
 2. Tick the website that the product runs on.
 
-**Select by Tags**, the default, sells every property that carries a tag. A product needs at
-least one property or tag; without one, the save is refused.
+**Select by Tags**, the default, sells every property that carries one of the tags you tick.
+A product needs at least one property or tag; without one, the save is refused.
 
 ### Step 5: Principal Access Control
 
@@ -113,7 +114,8 @@ placements and the creative formats, so selecting one hides the manual inventory
 
 Do not leave both **Ad Units** and **Placements** empty. The form saves such a product, but
 every media buy on it is refused, because a Google Ad Manager line item must target ad units
-or placements.
+or placements. Only a buy on a sandbox account goes through, because it creates nothing in
+Google Ad Manager.
 
 ### Step 7: Creative Formats
 
@@ -207,14 +209,20 @@ the creative formats, the inventory profile, the measurement fields and the pric
 Before you click **Create Product** again:
 
 1. Correct the field that the message names.
-2. Fill in these sections again: **Advertising Channels**, **Countries**,
-   **Publisher Properties**, **Principal Access Control**, **Ad Units** and **Placements**, and
-   **Product Image URL**.
-3. Check the pricing options. If the form shows an extra option with no pricing model, click
-   its **Remove** button.
-4. Check the other sections from top to bottom.
+2. Fill in these sections again: **Advertising Channels**, **Publisher Properties**,
+   **Principal Access Control**, **Ad Units** and **Placements**, and **Product Image URL**.
+3. Check **Countries**. The form selects **All Countries (No Restriction)** again, beside at
+   most the first country you selected. While **All Countries** stays selected, the product
+   has no country restriction.
+4. Check **Include child ad units in targeting**. The form ticks it again.
+5. Check the pricing options. The form shows each pricing option twice: first as you entered
+   it, then a second copy. Click **Remove** on each copy. A copy of a CPM option has no pricing
+   model, and the browser does not send the form until you remove it. A copy of a Flat Rate,
+   VCPM or CPC option keeps the pricing model but not the minimum spend, and a VCPM or CPC copy
+   also loses the floor price. If you keep a Flat Rate copy, the product gets that option twice.
+6. Check the other sections from top to bottom.
 
-Steps 2 and 3 matter most. Without ad units or placements, the product is saved but buys on it
+Steps 2 and 5 matter most. Without ad units or placements, the product is saved but buys on it
 fail. With an empty **Principal Access Control**, every advertiser sees the product.
 
 The following table lists the most common refusals.
@@ -223,12 +231,15 @@ The following table lists the most common refusals.
 |---------|------------|
 | Product must have at least one pricing option | Click **+ Add Pricing Option** and fill it in |
 | Rate is required for fixed pricing | Enter the **Rate** of the fixed-price option |
+| Floor price is required for auction pricing | Enter the **Floor Price** of the auction option, or remove a copy that step 5 describes |
 | A product must declare at least one creative format | Paste a format block into **Creative Formats**, or select an inventory profile |
 | format_options is not valid JSON at line ..., column ... | A bracket, quote or comma is missing. Clear the field and paste the block again |
 | format_options is not a valid canonical format declaration | A field name or value in the block is wrong. Paste the block again and change only the sizes |
 | At least one property must be selected | Tick a website under **Publisher Properties** |
 | At least one valid property tag is required | Tick a tag, or choose **Select by Property IDs** |
-| Your role does not allow this | You are signed in as a viewer. Ask a tenant admin for the manager role |
+
+A viewer's save does not come back to the form: the browser shows a plain **Forbidden** page.
+Ask a tenant admin for the manager role, as [Before you start](#before-you-start) says.
 
 ## Product form
 
@@ -355,8 +366,11 @@ either of these:
 
 The form lets you make both changes, but the stored settings keep the old values.
 
-On the Google Ad Manager edit form, clearing every ad unit or placement does not remove them:
-the product keeps the stored ones. To change them, select the new ones.
+On the Google Ad Manager edit form, removing an ad unit or a placement removes it from the
+product when you save. When you remove the last one and the product has no inventory profile,
+the save goes through with the warning "This product now targets no ad units and no
+placements. Buys on it fail until it has inventory again." Select new inventory before buyers
+book the product.
 
 Do not delete a product that a media buy uses, also when the buy is paused, waits for
 approval, or has not started yet. The products page does not reliably stop you. To hide a
