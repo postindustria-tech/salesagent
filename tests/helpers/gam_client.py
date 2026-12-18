@@ -440,6 +440,7 @@ def gam_delivery_row(
     line_item_id: str,
     impressions: int,
     spend: float,
+    clicks: int = 0,
     date: str = "2025-01-15",
 ) -> dict[str, object]:
     """One row of a GAM delivery report, keyed by GAM's own column names.
@@ -452,7 +453,7 @@ def gam_delivery_row(
         "Dimension.ORDER_ID": order_id,
         "Dimension.LINE_ITEM_ID": line_item_id,
         "Column.AD_SERVER_IMPRESSIONS": impressions,
-        "Column.AD_SERVER_CLICKS": 0,
+        "Column.AD_SERVER_CLICKS": clicks,
         "Column.AD_SERVER_CPM_AND_CPC_REVENUE": round(spend * 1_000_000),
     }
 

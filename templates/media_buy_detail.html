@@ -128,7 +128,7 @@
         {% if delivery_metrics.ctr %}
         <div class="detail-row">
             <span class="label">CTR:</span>
-            <span class="value">{{ "{:.2f}".format(delivery_metrics.ctr) }}%</span>
+            <span class="value">{{ "{:.2f}".format(delivery_metrics.ctr * 100) }}%</span>
         </div>
         {% endif %}
     </div>

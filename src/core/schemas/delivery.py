@@ -320,6 +320,8 @@ class AdapterPackageDelivery(SalesAgentBaseModel):
     package_id: str
     impressions: int
     spend: float
+    # The clicks the ad server measured for the package; None when it reports none.
+    clicks: int | None = None
     by_placement: list[dict[str, Any]] | None = None
     by_geo: list[dict[str, Any]] | None = None
     by_device_type: list[dict[str, Any]] | None = None

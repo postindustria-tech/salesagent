@@ -321,6 +321,41 @@ class AdapterUpdateResult(BaseModel):
     affected_packages: list[AffectedPackage]
 
 
+@dataclass(frozen=True)
+class BookedPackage:
+    """One package of a buy as the seller stored it: its id, budget and pricing terms.
+
+    ``pricing_info`` is ``MediaPackage.package_config["pricing_info"]`` as written at create
+    (``pricing_info_for``); ``unit_price`` is its one reader.
+    """
+
+    package_id: str
+    budget: float | None
+    pricing_info: Mapping[str, Any] | None
+
+
+@dataclass(frozen=True)
+class BookedBuy:
+    """A buy as the seller stored it, handed to ``get_media_buy_delivery`` by the delivery report.
+
+    The report has already read these rows for its own answer, so it passes them on rather
+    than have an adapter open a second database session inside the report's unit of work.
+    An adapter that asks its ad server ignores it; the mock adapter, whose simulated ad
+    server has no state of its own that survives a restart, simulates delivery from it.
+
+    ``status`` is the canonical lifecycle status (``resolve_canonical_status``), and
+    ``last_changed_at`` the row's ``updated_at``: the latest instant the status can have been
+    set, which is all the store says about when a buy was paused or canceled.
+    """
+
+    media_buy_id: str
+    flight_start: datetime
+    flight_end: datetime
+    status: str
+    last_changed_at: datetime | None
+    packages: tuple[BookedPackage, ...]
+
+
 class CreativeEngineAdapter(ABC):
     """Abstract base class for creative engine adapters."""
 
@@ -646,9 +681,12 @@ class AdServerAdapter(ABC):
 
     @abstractmethod
     def get_media_buy_delivery(
-        self, media_buy_id: str, date_range: ReportingPeriod, today: datetime
+        self, media_buy_id: str, date_range: ReportingPeriod, today: datetime, *, booked: BookedBuy | None = None
     ) -> AdapterGetMediaBuyDeliveryResponse:
-        """Gets delivery data for a media buy."""
+        """Gets delivery data for a media buy.
+
+        *booked* is the buy as the seller stored it, when the caller has it (``BookedBuy``).
+        """
         pass
 
     def get_packages_snapshot(
