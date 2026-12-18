@@ -79,10 +79,12 @@ PLATFORM_DEFAULT_ATTRIBUTION_MODEL = AttributionModel.last_touch
 # The media-buy-specific ReportingPeriod has identical fields (start, end) but different identity.
 # Adapters are typed to accept schemas.ReportingPeriod, so we use that here.
 
-from src.core.database.models import MediaBuy
+from src.adapters.base import BookedBuy, BookedPackage
+from src.core.database.models import MediaBuy, MediaPackage
 from src.core.database.repositories import MediaBuyRepository, MediaBuyUoW
+from src.core.database.repositories.adapter_config import read_adapter_config
 from src.core.database.repositories.delivery import POLL_SEQUENCE_TASK_TYPE, DeliveryRepository
-from src.core.helpers.adapter_helpers import get_adapter
+from src.core.helpers.adapter_helpers import get_adapter, simulating_adapter
 from src.core.resolved_identity import ResolvedIdentity, identity_of
 from src.core.schemas import (
     AggregatedTotals,
@@ -105,6 +107,7 @@ from src.core.tools._media_buy_status import (
     NO_MORE_DATA_STATUSES,
     resolve_canonical_status,
 )
+from src.core.tools._media_buy_transitions import flight_window
 
 
 def _is_circuit_breaker_open(tenant_id: str) -> bool:
@@ -183,7 +186,18 @@ def get_media_buy_delivery(
     """
     principal_id = identity.principal.principal_id
     tenant = identity.tenant
+    # get-media-buy-delivery-request.json, ``account``: "Filter delivery data to a specific
+    # account. When omitted, returns data across all accessible accounts." The resolver
+    # puts an account on the identity iff the request named one.
+    account_filter = identity.account.account_id if identity.account is not None else None
     adapter = get_adapter(identity)
+    # Each buy is read on its own account. A request naming an account reads only that
+    # account's buys, which the identity's adapter answers. A request naming none may hold
+    # buys of sandbox accounts beside live ones, and sandbox.mdx forbids a sandbox buy any
+    # "real ad platform API calls": those are answered by the simulating adapter. Its config
+    # row is read here, before the unit of work opens, because the read takes a session of
+    # its own, and opening one inside the unit would close the unit's session.
+    sandbox_config_row = read_adapter_config(tenant.tenant_id) if account_filter is None else None
     # The one reading of the clock for this request. The default period, the status
     # reference date, the adapter's "today" and next_expected_at all derive from it.
     now = datetime.now(UTC)
@@ -217,7 +231,13 @@ def get_media_buy_delivery(
         assert uow.media_buys is not None
         repo = uow.media_buys
 
-        target_media_buys = _get_target_media_buys(req, principal_id, repo, reference_date)
+        target_media_buys = _get_target_media_buys(req, principal_id, repo, reference_date, account_filter)
+        # The buys booked on a sandbox account, read before any adapter call: an adapter may
+        # open a session of its own (GAM reads the buy's line items), which closes this one.
+        sandbox_buy_ids = repo.sandbox_media_buy_ids([buy_id for buy_id, _ in target_media_buys])
+        sandbox_adapter = (
+            simulating_adapter(identity, sandbox_config_row) if sandbox_buy_ids and not identity.in_sandbox else adapter
+        )
 
         # Diff requested IDs vs found IDs to report missing ones
         not_found_errors: list[Error] = []
@@ -267,9 +287,9 @@ def get_media_buy_delivery(
         total_spend = 0.0
         total_impressions = 0
         media_buy_count = 0
-        total_clicks = 0
         # Spec-optional ("if applicable") — stay None (omitted) unless at least
         # one buy reports the metric; never zeroed.
+        total_clicks: float | None = None
         total_conversions: float | None = None
         total_conversion_value: float | None = None
 
@@ -294,6 +314,8 @@ def get_media_buy_delivery(
                 # or draft buy inside its flight window must not report "active"
                 # just because the dates line up.
                 status = resolve_canonical_status(buy, reference_date)
+                media_packages = packages_by_buy.get(media_buy_id, [])
+                booked = booked_buy(buy, media_packages, status)
 
                 # Override status when circuit breaker is open (reporting
                 # degraded). "reporting_delayed" means "delivery data temporarily
@@ -319,13 +341,15 @@ def get_media_buy_delivery(
                 # Call adapter to get per-package delivery metrics
                 # Note: Mock adapter returns simulated data, GAM adapter returns real data from Reporting API
                 try:
-                    adapter_response = adapter.get_media_buy_delivery(
+                    buy_adapter = sandbox_adapter if media_buy_id in sandbox_buy_ids else adapter
+                    adapter_response = buy_adapter.get_media_buy_delivery(
                         media_buy_id=media_buy_id,
                         date_range=reporting_period,
                         # The time the adapter reads delivery at: the period end, but
                         # never later than now, because nothing has been delivered after
                         # now. Only the mock adapter reads it, as its simulation clock.
                         today=min(end_dt, now),
+                        booked=booked,
                     )
 
                     # Map adapter's by_package to package_id -> metrics
@@ -333,7 +357,7 @@ def get_media_buy_delivery(
                         adapter_package_metrics[adapter_pkg.package_id] = {
                             "impressions": float(adapter_pkg.impressions),
                             "spend": float(adapter_pkg.spend),
-                            "clicks": None,  # AdapterPackageDelivery doesn't have clicks yet
+                            "clicks": adapter_pkg.clicks,
                             "by_placement": adapter_pkg.by_placement,
                             "by_geo": adapter_pkg.by_geo,
                             "by_device_type": adapter_pkg.by_device_type,
@@ -350,6 +374,7 @@ def get_media_buy_delivery(
                         raise AdCPInternalError(details=EntityRefDetails(media_buy_id=media_buy_id))
                     spend = float(totals.spend)
                     impressions = int(totals.impressions)
+                    adapter_clicks = totals.clicks
                     raw_conversions = getattr(adapter_response.totals, "conversions", None)
                     adapter_conversions = float(raw_conversions) if raw_conversions is not None else None
                     raw_conversion_value = getattr(adapter_response.totals, "conversion_value", None)
@@ -392,7 +417,6 @@ def get_media_buy_delivery(
                 # One entry per persisted package: the rows are the buy's packages, under the
                 # ids create_media_buy returned, each priced from the terms stored with it.
                 package_deliveries = []
-                media_packages = packages_by_buy.get(media_buy_id, [])
                 for media_pkg in media_packages:
                     package_id = media_pkg.package_id
                     pricing = _package_pricing(package_id, media_pkg.package_config.get("pricing_info"))
@@ -400,10 +424,12 @@ def get_media_buy_delivery(
                     raw_placements: list[dict[str, Any]] | None = None
                     raw_geo: list[dict[str, Any]] | None = None
                     raw_device_type: list[dict[str, Any]] | None = None
+                    reported_clicks: float | None = None
                     pkg_metrics = adapter_package_metrics.get(package_id)
                     if pkg_metrics is not None:
                         package_spend = pkg_metrics["spend"]
                         package_impressions = pkg_metrics["impressions"]
+                        reported_clicks = cast("float | None", pkg_metrics["clicks"])
                         _raw = pkg_metrics.get("by_placement")
                         raw_placements = _raw if isinstance(_raw, list) else None
                         _raw_geo = pkg_metrics.get("by_geo")
@@ -415,12 +441,14 @@ def get_media_buy_delivery(
                         package_spend = spend / len(media_packages)
                         package_impressions = impressions / len(media_packages)
 
-                    package_clicks = (
-                        # FIXME(#2394): the base is the buy's spend, not the package's.
-                        floor(spend / pricing["rate"])
-                        if pricing["pricing_model"] == PricingModel.cpc.value and pricing["rate"]
-                        else None
-                    )
+                    # The ad server's count wins. Without one, a CPC package's clicks are what
+                    # its own spend bought at its rate; any other package has none to report.
+                    if reported_clicks is not None:
+                        package_clicks: float | None = reported_clicks
+                    elif pricing["pricing_model"] == PricingModel.cpc.value and pricing["rate"]:
+                        package_clicks = floor(package_spend / pricing["rate"])
+                    else:
+                        package_clicks = None
 
                     # Build placement breakdown if reporting_dimensions includes "placement"
                     placement_dim = req.reporting_dimensions.placement if req.reporting_dimensions else None
@@ -453,10 +481,11 @@ def get_media_buy_delivery(
                         )
                     )
 
-                # Calculate clicks and CTR (click-through rate) where applicable
-
-                clicks = 0
-
+                # The buy's clicks are the ad server's total, and omitted (None) when it reports
+                # none -- never an invented zero (delivery-metrics.json makes clicks optional;
+                # get_media_buy_delivery.mdx: "Number of ad clicks (if available)"). A CPC
+                # package's derived count stays on the package, as before.
+                clicks = float(adapter_clicks) if adapter_clicks is not None else None
                 ctr = (clicks / impressions) if clicks is not None and impressions > 0 else None
 
                 # Validate the resolver's string against the library enum at the
@@ -490,7 +519,8 @@ def get_media_buy_delivery(
                 total_spend += spend
                 total_impressions += impressions
                 media_buy_count += 1
-                total_clicks += clicks if clicks is not None else 0
+                if clicks is not None:
+                    total_clicks = (total_clicks or 0.0) + clicks
                 if adapter_conversions is not None:
                     total_conversions = (total_conversions or 0.0) + adapter_conversions
                 if adapter_conversion_value is not None:
@@ -615,7 +645,7 @@ def get_media_buy_delivery(
             aggregated_totals=AggregatedTotals(
                 impressions=float(total_impressions),
                 spend=total_spend,
-                clicks=float(total_clicks) if total_clicks else None,
+                clicks=total_clicks,
                 completed_views=None,
                 conversions=total_conversions,
                 conversion_value=total_conversion_value,
@@ -696,6 +726,7 @@ def _get_target_media_buys(
     principal_id: str,
     repo: MediaBuyRepository,
     reference_date: date,
+    account_id: str | None = None,
 ) -> list[tuple[str, MediaBuy]]:
     # The internal delivery filter vocabulary is exactly the canonical status
     # set (pending_creatives, pending_start, active, paused, completed,
@@ -711,11 +742,9 @@ def _get_target_media_buys(
     else:
         filter_statuses = _resolve_delivery_status_filter(req.status_filter, valid_internal_statuses)
 
-    # Fetch media buys by IDs or all for principal
-    if req.media_buy_ids:
-        fetched_buys = repo.get_by_principal(principal_id, media_buy_ids=req.media_buy_ids)
-    else:
-        fetched_buys = repo.get_by_principal(principal_id)
+    # Fetch media buys by IDs or all for principal, on the named account only when one is
+    # named. A requested buy of another account is then not found, as for get_media_buys.
+    fetched_buys = repo.get_by_principal(principal_id, media_buy_ids=req.media_buy_ids or None, account_id=account_id)
 
     # Filter on the persisted status (authoritative), date-refined against the same
     # reference date the reported status uses.
@@ -942,6 +971,32 @@ def _build_device_type_breakdown(
 
     limited, truncated = _apply_breakdown_limit(entries, device_type_dim)
     return limited, truncated
+
+
+def booked_buy(buy: MediaBuy, packages: list[MediaPackage], status: str) -> BookedBuy | None:
+    """The buy as stored, for an adapter that reports from the seller's rows (``BookedBuy``).
+
+    None for a row with no flight window, which no create path writes (both date columns
+    are NOT NULL).
+    """
+    window = flight_window(buy)
+    if window is None:
+        return None
+    return BookedBuy(
+        media_buy_id=buy.media_buy_id,
+        flight_start=window[0],
+        flight_end=window[1],
+        status=status,
+        last_changed_at=buy.updated_at,
+        packages=tuple(
+            BookedPackage(
+                package_id=package.package_id,
+                budget=float(package.budget) if package.budget is not None else None,
+                pricing_info=package.package_config.get("pricing_info"),
+            )
+            for package in packages
+        ),
+    )
 
 
 def _package_pricing(package_id: str, pricing_info: dict[str, Any] | None) -> dict[str, Any]:

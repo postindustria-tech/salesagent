@@ -29,6 +29,7 @@ from src.adapters.base import (
     AdapterCreateResult,
     AdapterUpdateResult,
     AdServerAdapter,
+    BookedBuy,
     TargetingCapabilities,
 )
 
@@ -965,7 +966,7 @@ class GoogleAdManager(AdServerAdapter):
         )
 
     def get_media_buy_delivery(
-        self, media_buy_id: str, date_range: ReportingPeriod, today: datetime
+        self, media_buy_id: str, date_range: ReportingPeriod, today: datetime, *, booked: BookedBuy | None = None
     ) -> AdapterGetMediaBuyDeliveryResponse:
         """Get delivery metrics for a media buy from GAM using ReportService.
 
@@ -1084,7 +1085,6 @@ class GoogleAdManager(AdServerAdapter):
         total_impressions = metrics_of_buy["total_impressions"]
         total_clicks = metrics_of_buy["total_clicks"]
         total_spend = metrics_of_buy["total_spend"]
-        avg_ctr = metrics_of_buy["average_ctr"]
 
         # Build daily breakdown from reporting data
         daily_breakdown = []
@@ -1127,15 +1127,19 @@ class GoogleAdManager(AdServerAdapter):
         # the buy, so a line item with no rows has delivered nothing, and is reported at zero.
         line_item_metrics: dict[str, dict[str, Any]] = {}
         for row in rows_of_buy:
-            metrics = line_item_metrics.setdefault(str(row["line_item_id"]), {"impressions": 0, "spend": 0.0})
+            metrics = line_item_metrics.setdefault(
+                str(row["line_item_id"]), {"impressions": 0, "spend": 0.0, "clicks": 0}
+            )
             metrics["impressions"] += row.get("impressions", 0)
             metrics["spend"] += row.get("spend", 0.0)
-        zero = {"impressions": 0, "spend": 0.0}
+            metrics["clicks"] += row.get("clicks", 0)
+        zero = {"impressions": 0, "spend": 0.0, "clicks": 0}
         by_package = [
             AdapterPackageDelivery(
                 package_id=package_id,
                 impressions=int(line_item_metrics.get(line_item_id, zero)["impressions"]),
                 spend=line_item_metrics.get(line_item_id, zero)["spend"],
+                clicks=int(line_item_metrics.get(line_item_id, zero)["clicks"]),
             )
             for line_item_id, package_id in package_by_line_item.items()
         ]
@@ -1147,8 +1151,11 @@ class GoogleAdManager(AdServerAdapter):
             totals=DeliveryTotals(
                 impressions=total_impressions,
                 spend=total_spend,
-                clicks=total_clicks if total_clicks > 0 else None,
-                ctr=avg_ctr if avg_ctr > 0 else None,
+                # The report's AD_SERVER_CLICKS column: a measured count, so zero is a real zero.
+                # ctr is the fraction delivery-metrics.json defines ("clicks/impressions",
+                # maximum 1); calculate_metrics' average_ctr is a percentage.
+                clicks=total_clicks,
+                ctr=total_clicks / total_impressions if total_impressions else None,
                 completed_views=None,
                 completion_rate=None,
             ),

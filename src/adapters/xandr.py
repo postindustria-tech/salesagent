@@ -11,7 +11,13 @@ from typing import Any
 from dateutil import parser as dateutil_parser
 from pydantic import JsonValue
 
-from src.adapters.base import AdapterCreateRequest, AdapterCreateResult, AdapterUpdateResult, AdServerAdapter
+from src.adapters.base import (
+    AdapterCreateRequest,
+    AdapterCreateResult,
+    AdapterUpdateResult,
+    AdServerAdapter,
+    BookedBuy,
+)
 from src.adapters.utils.pricing import resolve_package_rate
 from src.adapters.vendor_http import VendorHttpClient, require_vendor
 from src.core.exceptions import AdCPAdapterError, AdCPConfigurationError, AdCPInternalError
@@ -693,7 +699,7 @@ class XandrAdapter(AdServerAdapter):
             raise
 
     def get_media_buy_delivery(
-        self, media_buy_id: str, date_range: ReportingPeriod, today: datetime
+        self, media_buy_id: str, date_range: ReportingPeriod, today: datetime, *, booked: BookedBuy | None = None
     ) -> AdapterGetMediaBuyDeliveryResponse:
         """Get delivery data from Xandr reporting."""
         # NOTE: This is a stub implementation - needs full refactor to match current API

@@ -33,6 +33,7 @@ from src.adapters.base import (
     AdapterCreateResult,
     AdapterUpdateResult,
     AdServerAdapter,
+    BookedBuy,
     CreativeEngineAdapter,
     TargetingCapabilities,
 )
@@ -561,7 +562,7 @@ class BroadstreetAdapter(AdServerAdapter):
         return CheckMediaBuyStatusResponse(media_buy_id=media_buy_id, status="active")
 
     def get_media_buy_delivery(
-        self, media_buy_id: str, date_range: ReportingPeriod, today: datetime
+        self, media_buy_id: str, date_range: ReportingPeriod, today: datetime, *, booked: BookedBuy | None = None
     ) -> AdapterGetMediaBuyDeliveryResponse:
         """Get delivery data for a media buy.
 
@@ -583,7 +584,7 @@ class BroadstreetAdapter(AdServerAdapter):
         return AdapterGetMediaBuyDeliveryResponse(
             media_buy_id=media_buy_id,
             reporting_period=date_range,
-            totals=DeliveryTotals(impressions=0, spend=0, clicks=0, ctr=0.0, completed_views=0, completion_rate=0.0),
+            totals=DeliveryTotals(impressions=0, spend=0),
             by_package=[],
             currency="USD",
         )
