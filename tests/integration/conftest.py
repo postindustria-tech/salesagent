@@ -12,7 +12,7 @@ from pathlib import Path
 import psycopg2
 import pytest
 from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
-from sqlalchemy import create_engine, delete, select
+from sqlalchemy import create_engine
 
 from scripts.setup.seed_products import seed_verified_website, whole_publisher_selections
 from src.admin.app import create_app
@@ -26,7 +26,8 @@ from tests.integration.conftest_ci_seed import ci_test_principal  # noqa: F401
 
 admin_app = create_app()
 from src.core.database.database_session import get_db_session
-from src.core.database.models import MediaBuy, MediaPackage, Principal, ProductPublisherSelection, Tenant
+from src.core.database.models import MediaBuy, MediaPackage, ProductPublisherSelection, Tenant
+from tests.factories import AdvertisingPolicyFactory
 from tests.fixtures import TenantFactory
 from tests.helpers.local_http_origin import run_local_origin
 from tests.helpers.local_mcp_origin import MCPOrigin, run_mcp_origin
@@ -40,18 +41,6 @@ from tests.utils.database_helpers import vhost_for
 
 # integration_db fixture moved to tests/conftest_db.py (visible to all test suites including tests/bdd/)
 # It is available here via tests/conftest.py -> from tests.conftest_db import *
-
-
-def cleanup_tenant(tenant_id: str) -> None:
-    """Delete tenant and all dependent data (correct FK order)."""
-    with get_db_session() as session:
-        mb_ids = session.scalars(select(MediaBuy.media_buy_id).where(MediaBuy.tenant_id == tenant_id)).all()
-        if mb_ids:
-            session.execute(delete(MediaPackage).where(MediaPackage.media_buy_id.in_(mb_ids)))
-        session.execute(delete(MediaBuy).where(MediaBuy.tenant_id == tenant_id))
-        session.execute(delete(Principal).where(Principal.tenant_id == tenant_id))
-        session.execute(delete(Tenant).where(Tenant.tenant_id == tenant_id))
-        session.commit()
 
 
 def make_media_buy(tenant_id: str, principal_id: str, media_buy_id: str, **kwargs) -> MediaBuy:
@@ -84,6 +73,24 @@ def make_package(media_buy_id: str, package_id: str, **kwargs) -> MediaPackage:
         package_id=package_id,
         **defaults,
     )
+
+
+@pytest.fixture
+def database_down(monkeypatch):
+    """The settings name a PostgreSQL port nothing listens on, so every connect is refused.
+
+    A real outage with no test database. Request it after anything that reloads the settings
+    (``create_app()`` does), or the reload discards the injected URL.
+    """
+    from src.core.database.database_session import reset_engine, reset_health_state
+    from tests.helpers.settings_injection import inject_database
+
+    inject_database(monkeypatch, database_url="postgresql://probe:probe@127.0.0.1:1/probe", database_connect_timeout=1)
+    reset_engine()
+    yield
+    # Whatever ran marked the database unhealthy, and the engine points at the refused port.
+    reset_engine()
+    reset_health_state()
 
 
 @pytest.fixture
@@ -163,7 +170,7 @@ def admin_client(integration_db):
 
 
 @pytest.fixture
-def gam_oauth_configured(admin_client, monkeypatch):
+def gam_oauth_configured(admin_client, monkeypatch, request):
     """GAM OAuth is set up, and no authorization bypass is available.
 
     ``require_tenant_access`` waves a ``test_user`` session through on the composed
@@ -173,15 +180,18 @@ def gam_oauth_configured(admin_client, monkeypatch):
     live settings object the views read (the environment is loaded once).
     """
     from src.core.config import get_settings
+    from tests.helpers.admin_session import no_configured_super_admins
 
     auth = get_settings().auth
-    monkeypatch.setattr(auth, "super_admin_emails", "")
-    monkeypatch.setattr(auth, "super_admin_domains", "")
     monkeypatch.setattr(auth, "gam_oauth_client_id", "gam-oauth-client.apps.googleusercontent.com")
     monkeypatch.setattr(auth, "gam_oauth_client_secret", "GOCSPX-gam-oauth-client-secret")
     # ``gam_authorize`` only tests ``current_app.oauth`` for presence; whether the
     # module-level app registered a provider depends on the shell's GOOGLE_CLIENT_ID.
-    monkeypatch.setattr(admin_client.application, "oauth", object(), raising=False)
+    monkeypatch.setattr(
+        admin_client.application, "oauth", object() if getattr(request, "param", True) else None, raising=False
+    )
+    with no_configured_super_admins():
+        yield
 
 
 @pytest.fixture
@@ -241,7 +251,7 @@ def test_tenant_with_data(integration_db):
             auth_setup_mode=False,  # Disable setup mode for production-ready auth
             auto_approve_format_ids=[],  # JSONType expects list, not json.dumps()
             human_review_required=False,
-            policy_settings={},  # JSONType expects dict, not json.dumps()
+            advertising_policy=AdvertisingPolicyFactory(enabled=False),  # policy saved (#2698)
             authorized_emails=["test@example.com"],  # Required for access control
             created_at=now,
             updated_at=now,
@@ -371,6 +381,7 @@ def sample_tenant(integration_db):
             authorized_domains=["example.com"],
             auto_approve_format_ids=["display_300x250"],
             human_review_required=False,
+            advertising_policy=AdvertisingPolicyFactory(enabled=False),  # policy saved (#2698)
             created_at=now,
             updated_at=now,
         )
@@ -958,6 +969,9 @@ def add_required_setup_data(session, tenant_id: str):
         tenant.auth_setup_mode = False
         if tenant.ad_server is None:
             tenant.ad_server = "mock"
+        # A tenant with no saved policy fails the advertising_policy task (#2698).
+        if tenant.advertising_policy is None:
+            tenant.advertising_policy = AdvertisingPolicyFactory(enabled=False)
         session.flush()
 
     # TenantAuthConfig
@@ -1225,17 +1239,10 @@ def bound_factory_session(integration_db):
     because a caller that only borrowed the binding would still have to manage the
     SASession itself and that is where the hand-rolled versions diverge.
     """
-    from sqlalchemy.orm import Session as SASession
+    from tests.utils.database_helpers import bound_factory_session as bound
 
-    from src.core.database.database_session import get_engine
-    from tests.utils.database_helpers import bind_factories_to_session
-
-    session = SASession(bind=get_engine())
-    try:
-        with bind_factories_to_session(session):
-            yield session
-    finally:
-        session.close()
+    with bound() as session:
+        yield session
 
 
 #: Integration tests ledgered pending rewrite — see ``known_failures.txt`` next to this

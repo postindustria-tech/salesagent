@@ -146,7 +146,7 @@ class TestTenantDashboard:
         # Look for key dashboard elements rather than broad error checking
         assert b'<div class="metric-label">Booked Budget</div>' in response.data
         # The activity feed's Review & Approve opens the workflows page; the old task URL had no route.
-        assert b"/tenant/test_metrics/workflows`" in response.data
+        assert b'/tenant/${ "test_metrics" }/workflows`' in response.data
         assert b"/tasks/${taskId}/approve" not in response.data
         assert b"Live Media Buys" in response.data
         assert b"Needs Attention" in response.data

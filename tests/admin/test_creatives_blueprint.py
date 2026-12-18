@@ -7,17 +7,22 @@ Requires PostgreSQL (integration_db fixture).
 import uuid
 from datetime import UTC, datetime
 from typing import NamedTuple
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlalchemy import delete, select
 
+from src.adapters.base import AdapterCreateResult
+from src.adapters.gam.managers.orders import GAMOrdersManager
 from src.admin.app import create_app
+from src.admin.utils.helpers import ORDER_WAITS_FOR_AD_SERVER_APPROVAL
 from src.core.database.database_session import get_db_session
 from src.core.database.models import Creative, Principal, Tenant
+from src.core.exceptions import AdCPAdapterError
 from src.core.tools.media_buy_create import CreativePushFailure
 from tests.factories import stamp_format_identity
 from tests.factories.principal import plaintext_token_for
+from tests.helpers.gam_client import stub_gam_client_manager
 from tests.helpers.media_buy_approval import (
     ADAPTER_BOUNDARY,
     adapter_success,
@@ -300,7 +305,9 @@ def _seed_buy_held_on_one_creative(*, starts_in_days: int) -> _HeldBuy:
     Approving that creative is what unblocks the buy, and the unblocking runs the REAL
     ``execute_approved_media_buy`` — so the buy needs everything that callee
     reconstructs from (see ``seed_pending_buy``) and the creative needs assets the
-    pre-upload asset gate can read (see ``uploadable_creative``).
+    pre-upload asset gate can read (see ``uploadable_creative``). The creative is assigned to
+    the buy's own package, as every production writer assigns one: the approval reads each
+    assigned creative for the package it is assigned to.
     """
     from tests.factories import CreativeAssignmentFactory, CreativeFactory
 
@@ -311,7 +318,8 @@ def _seed_buy_held_on_one_creative(*, starts_in_days: int) -> _HeldBuy:
         principal=buy.principal,
         status="pending_review",
     )
-    CreativeAssignmentFactory(creative=creative, media_buy=buy.media_buy, package_id="pkg_unblock")
+    (package,) = buy.media_buy.packages
+    CreativeAssignmentFactory(creative=creative, media_buy=buy.media_buy, package_id=package.package_id)
     return _HeldBuy(buy, creative)
 
 
@@ -384,6 +392,29 @@ class TestCreativeApprovalRetroactivePush:
         assert data["success"] is True
         assert any("see server logs" in w for w in data.get("warnings", []))
         assert not any("GAM rejected" in w for w in data.get("warnings", []))
+
+    def test_push_refused_with_a_typed_error_names_its_code_in_the_warning(self, client, test_tenant, factory_session):
+        """A creative on live buys only approves no buy, so the answer depends on the push alone."""
+        _auth_session(client, test_tenant)
+        creative_id = _create_creative_for_retro_push(factory_session, test_tenant, status="pending_review")
+        media_buy_id, package_id = _create_active_media_buy(factory_session, test_tenant, status="active")
+        _create_assignment(factory_session, test_tenant, creative_id, media_buy_id, package_id)
+        error = AdCPAdapterError()
+
+        with (
+            patch(_SIDE_EFFECTS_PATCH),
+            patch(_PUSH_PATCH, return_value=CreativePushFailure("GAM rejected the creative", error=error)),
+        ):
+            response = client.post(
+                f"/tenant/{test_tenant}/creatives/review/{creative_id}/approve",
+                content_type="application/json",
+                json={},
+            )
+
+        assert response.status_code == 200, response.data
+        assert response.get_json()["warnings"] == [
+            f"Creative {creative_id} was not pushed to buy {media_buy_id}: {error.error_code}"
+        ]
 
     def test_no_active_buy_no_push_called(self, client, test_tenant, factory_session):
         """Approving a creative with no buy assignments does not call push."""
@@ -537,6 +568,31 @@ class TestCreativeApprovalUnblocksMediaBuy:
             confirms=True,
             subject="approving the last pending creative",
         )
+
+    def test_unblocked_buy_warns_when_its_order_waits_in_the_ad_server(self, client, factory_session):
+        """A seller whose GAM role may not approve orders must learn that the order is still a draft."""
+        seeded = _seed_buy_held_on_one_creative(starts_in_days=7)
+        login_as(client, tenant_id=seeded.tenant_id)
+        adapter = MagicMock()
+        adapter.orders_manager = GAMOrdersManager(
+            client_manager=stub_gam_client_manager(order_approval_fault="OrderActionError.PERMISSION_DENIED")
+        )
+
+        with (
+            patch(_SIDE_EFFECTS_PATCH),
+            patch(ADAPTER_BOUNDARY, return_value=AdapterCreateResult(media_buy_id="555", packages=[])),
+            patch("src.core.tools.media_buy_create.get_adapter", return_value=adapter),
+        ):
+            response = client.post(
+                f"/tenant/{seeded.tenant_id}/creatives/review/{seeded.creative.creative_id}/approve",
+                content_type="application/json",
+                json={"approved_by": "test@example.com"},
+            )
+
+        assert response.status_code == 200, response.data
+        with client.session_transaction() as flask_session:
+            flashes = flask_session.get("_flashes", [])
+        assert flashes == [("warning", ORDER_WAITS_FOR_AD_SERVER_APPROVAL)]
 
     def test_approval_after_the_flight_end_completes_the_buy(self, client, factory_session):
         """A buy whose creatives are approved AFTER its flight window closed is completed.
