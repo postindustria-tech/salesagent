@@ -5,7 +5,7 @@ import pkgutil
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from pydantic_ai.exceptions import AgentRunError, UserError
+from pydantic_ai.exceptions import AgentRunError, ModelHTTPError, UserError
 
 from src.core.logging_config import log_safe
 from src.core.security.outbound_http import is_transport_failure
@@ -61,6 +61,9 @@ _logfire_configured = False
 
 def configure_logfire(token: str | None = None) -> bool:
     """Configure Logfire for AI observability.
+
+    This configures the whole PROCESS: every tenant's AI spans go to the project the token
+    names. Only the platform's own token belongs here, never a tenant's ``logfire_token``.
 
     Args:
         token: Optional Logfire token. If not provided, uses LOGFIRE_TOKEN env var
@@ -165,9 +168,6 @@ class AIServiceFactory:
         resolved = self.resolve(seller_ai, platform_fallback=platform_fallback)
         if resolved is None:
             return None
-        if isinstance(seller_ai, TenantAIConfig) and seller_ai.logfire_token:
-            configure_logfire(seller_ai.logfire_token)
-
         logger.debug("Creating Pydantic AI model: %s:%s", resolved.provider, resolved.model)
         model_path, provider_path = PROVIDER_MODELS[resolved.provider]
         try:
@@ -183,8 +183,14 @@ class AIProviderError(Exception):
 
     Raised by :func:`run_agent` so a consumer that degrades when the model is unavailable
     (ranking, the policy check, order naming) catches this one type, while a defect in its
-    own code still propagates.
+    own code still propagates. ``status_code`` is the HTTP status the provider answered
+    with (pydantic-ai's ``ModelHTTPError``), or ``None`` when it answered none, so a
+    caller decides on the cause without reading the provider's text.
     """
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 async def run_agent[OutputT](agent: "Agent[None, OutputT]", prompt: str) -> "AgentRunResult[OutputT]":
@@ -193,17 +199,19 @@ async def run_agent[OutputT](agent: "Agent[None, OutputT]", prompt: str) -> "Age
     The one place a provider failure is told apart from everything else. pydantic-ai wraps
     most provider failures in ``AgentRunError`` (``ModelHTTPError``, ``ModelAPIError``,
     ``UnexpectedModelBehavior``, ``UsageLimitExceeded``, ...) and reports a model it cannot
-    use as ``UserError``. It does not wrap every SDK's transport: google-genai raises
-    ``httpx.ConnectError`` unwrapped for an unreachable endpoint and
-    ``httpx.RemoteProtocolError`` for a dropped connection, which ``is_transport_failure``
-    recognises without importing httpx outside the egress seam. Anything else is not the
-    provider and propagates unchanged.
+    use as ``UserError``, and a dropped or refused connection as ``ModelConnectionError``.
+    It does not wrap every HTTP failure: google-genai raises ``httpx2.DecodingError``
+    unwrapped for a response body that does not decode, and an SDK on either httpx
+    generation can raise that generation's ``HTTPError`` bare. ``is_transport_failure`` recognises both generations
+    without importing httpx outside the egress seam. Anything else is not the provider and
+    propagates unchanged.
     """
     try:
         return await agent.run(prompt)
     except Exception as e:
         if isinstance(e, AgentRunError | UserError) or is_transport_failure(e):
-            raise AIProviderError(f"{type(e).__name__}: {e}") from e
+            status_code = e.status_code if isinstance(e, ModelHTTPError) else None
+            raise AIProviderError(f"{type(e).__name__}: {e}", status_code=status_code) from e
         raise
 
 
@@ -217,9 +225,16 @@ def tenant_ai_enabled(tenant: "Tenant", *, platform_fallback: bool = True) -> bo
     the creative-review page told a seller who had configured AI in the `ai_config` column
     that it needed a Gemini key, while the AI steps ran for it.
     """
-    return (
-        AIServiceFactory().resolve(TenantAIConfig.from_tenant(tenant), platform_fallback=platform_fallback) is not None
-    )
+    return seller_ai_enabled(TenantAIConfig.from_tenant(tenant), platform_fallback=platform_fallback)
+
+
+def seller_ai_enabled(seller_ai: SellerAIConfig, *, platform_fallback: bool = True) -> bool:
+    """`tenant_ai_enabled` for a caller that already holds the resolved `SellerAIConfig`.
+
+    `TenantContext.ai_config` is that answer, resolved once per request, so the request
+    path asks this rather than going back to the row.
+    """
+    return AIServiceFactory().resolve(seller_ai, platform_fallback=platform_fallback) is not None
 
 
 @lru_cache(maxsize=1)

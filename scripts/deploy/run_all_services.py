@@ -222,23 +222,6 @@ def check_schema_issues():
         print(f"⚠️  Could not check schema: {e}")
 
 
-def init_database():
-    """Initialize database schema and default data."""
-    print("📦 Initializing database schema and default data...")
-    print(
-        "ℹ️  Note: init_db() is safe - it only creates tables (IF NOT EXISTS) and default tenant (if no tenants exist)"
-    )
-
-    # In a child process, like the migrations: init_db imports the ORM models and with them
-    # every generated adcp schema class (several hundred MB). This launcher lives as long as
-    # the container, so an in-process import would stay resident for no further use.
-    result = subprocess.run([sys.executable, "-m", "src.core.database.database"])
-    if result.returncode != 0:
-        print(f"❌ Database initialization failed (exit code {result.returncode})")
-        sys.exit(1)
-    print("✅ Database initialization complete")
-
-
 def stop_services() -> None:
     """Stop every running service: ask all of them, wait one shared grace period, kill the rest.
 
@@ -346,10 +329,13 @@ def run_migrations():
 
 def run_mcp_server():
     """Run the MCP server."""
-    print("Starting MCP server on port 8080...")
-    # nginx proxies to 8080 whatever ADCP_SALES_PORT says, so the port is passed as an
-    # argument rather than by rewriting the child's environment.
-    run_service("MCP server", [sys.executable, "scripts/run_server.py", "--port", "8080"], "[MCP]")
+    runtime = get_settings().runtime
+    # nginx's upstream is fixed at 8080, so behind nginx the port is passed as an argument
+    # rather than by rewriting the child's environment. A deployment serving directly can
+    # choose its listener using the same setting as scripts/run_server.py.
+    port = runtime.adcp_sales_port if runtime.skip_nginx else 8080
+    print(f"Starting MCP server on port {port}...")
+    run_service("MCP server", [sys.executable, "scripts/run_server.py", "--port", str(port)], "[MCP]")
     print("MCP server stopped")
 
 
@@ -379,13 +365,13 @@ def run_nginx():
         print(f"[Nginx] Substituting SALES_AGENT_DOMAIN={sales_agent_domain}")
 
         # Read template, substitute variables, write to active config
-        with open(config_path) as f:
+        with open(config_path, encoding="utf-8") as f:
             config_content = f.read()
 
         # Simple string substitution for ${SALES_AGENT_DOMAIN}
         config_content = config_content.replace("${SALES_AGENT_DOMAIN}", sales_agent_domain)
 
-        with open("/etc/nginx/nginx.conf", "w") as f:
+        with open("/etc/nginx/nginx.conf", "w", encoding="utf-8") as f:
             f.write(config_content)
     else:
         config_path = "/etc/nginx/nginx-single-tenant.conf"
@@ -433,14 +419,19 @@ def main():
     # Check database connectivity
     check_database_health()
 
-    # Run migrations
-    run_migrations()
+    # Run migrations, unless the operator runs them as their own step (SKIP_MIGRATIONS=true,
+    # then `python scripts/ops/migrate.py` once per release before the service starts).
+    if get_settings().provisioning.skip_migrations:
+        print("ℹ️  SKIP_MIGRATIONS=true: not running migrations at start")
+    else:
+        run_migrations()
 
     # Check for schema issues (non-blocking)
     check_schema_issues()
 
-    # Initialize database
-    init_database()
+    # Starting the server provisions nothing: no tenant, credential or sample row (#2260).
+    # Tenants come from scripts/setup/setup_tenant.py, the Admin UI, or, for a local demo,
+    # scripts/setup/demo_tenant.py.
 
     # From here a stop signal is handed to the supervisor, which stops the services.
     handle_stop_signals(request_stop)
@@ -472,10 +463,11 @@ def main():
         print("\nPress Ctrl+C to stop all services")
     else:
         print("\n✅ Services started (nginx skipped):")
-        print("  - Unified server: http://localhost:8080")
-        print("    - MCP: http://localhost:8080/mcp")
-        print("    - A2A: http://localhost:8080/a2a")
-        print("    - Admin: http://localhost:8080/admin")
+        origin = f"http://localhost:{runtime.adcp_sales_port}"
+        print(f"  - Unified server: {origin}")
+        print(f"    - MCP: {origin}/mcp")
+        print(f"    - A2A: {origin}/a2a")
+        print(f"    - Admin: {origin}/admin")
         print("\nℹ️  Nginx reverse proxy skipped (SKIP_NGINX=true)")
         print("Press Ctrl+C to stop all services")
 

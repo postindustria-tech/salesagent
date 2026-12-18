@@ -73,7 +73,7 @@ class Binding:
 
     feature: str
     line: int
-    identifier: str
+    identifier: str | None
     tags: list[str]
     title: str
     sources: list[dict[str, str]] = field(default_factory=list)
@@ -236,7 +236,7 @@ def audit(repo: Path, adcp: Path) -> dict[str, Any]:
                 continue
 
             target = dist / rel
-            source["resolved"] = str(target.relative_to(adcp)) if target.exists() else ""
+            source["resolved"] = target.relative_to(adcp).as_posix() if target.exists() else ""
             if not target.exists():
                 binding.findings.append(f"cited path does not exist at {version}: {rel}")
                 binding.flag(BUCKET_WRONG_SOURCE)
@@ -329,11 +329,10 @@ def render_markdown(result: dict[str, Any]) -> str:
         "|---|---|---|---|---|",
     ]
     for b in result["bindings"]:
+        identifier = b["identifier"] or "—"
         findings = "<br>".join(b["findings"]) or "—"
         unverified = "<br>".join(b["unverified"]) or "—"
-        out.append(
-            f"| `{b['identifier']}` | {b['feature']}:{b['line']} | **{b['bucket']}** | {findings} | {unverified} |"
-        )
+        out.append(f"| `{identifier}` | {b['feature']}:{b['line']} | **{b['bucket']}** | {findings} | {unverified} |")
     return "\n".join(out) + "\n"
 
 

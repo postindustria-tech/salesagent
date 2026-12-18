@@ -15,9 +15,11 @@ from sqlalchemy import delete
 
 from src.core.database.database_session import get_db_session
 from src.core.database.models import MediaBuy, PersistedMediaBuyStatus, Principal, Tenant
+from tests.factories import CreativeAssignmentFactory
 from tests.factories.principal import plaintext_token_for
-from tests.integration.conftest import cleanup_tenant, make_media_buy, make_package
-from tests.utils.database_helpers import vhost_for
+from tests.harness._base import BareIntegrationEnv
+from tests.integration.conftest import make_media_buy, make_package
+from tests.utils.database_helpers import delete_tenant, tenant_row_counts, vhost_for
 
 pytestmark = [pytest.mark.integration, pytest.mark.requires_db]
 
@@ -44,7 +46,7 @@ def tenant_a(integration_db):
         session.add(tenant)
         session.commit()
     yield tenant_id
-    cleanup_tenant(tenant_id)
+    delete_tenant(tenant_id)
 
 
 @pytest.fixture
@@ -63,7 +65,7 @@ def tenant_b(integration_db):
         session.add(tenant)
         session.commit()
     yield tenant_id
-    cleanup_tenant(tenant_id)
+    delete_tenant(tenant_id)
 
 
 @pytest.fixture
@@ -296,6 +298,60 @@ class TestGetPackagesForIds:
             assert len(grouped.get("mb_b1", [])) == 0
 
 
+class TestFindPackageWithMediaBuyPrincipalScope:
+    """The lookup resolves the caller's packages and no one else's."""
+
+    def test_returns_the_callers_own_package(self, integration_db):
+        from src.core.database.repositories.media_buy import MediaBuyRepository
+        from tests.factories import MediaBuyFactory, MediaPackageFactory, PrincipalFactory, TenantFactory
+
+        with BareIntegrationEnv() as env:
+            tenant = TenantFactory(tenant_id="pkg_scope_own")
+            owner = PrincipalFactory(tenant=tenant, principal_id="prin_owner")
+            buy = MediaBuyFactory(tenant=tenant, principal=owner, media_buy_id="mb_owner")
+            MediaPackageFactory(media_buy=buy, package_id="pkg_owned")
+            session = env.get_session()
+            repo = MediaBuyRepository(session, "pkg_scope_own")
+            result = repo.find_package_with_media_buy("pkg_owned", "prin_owner")
+
+        assert result is not None
+        package, media_buy = result
+        assert package.package_id == "pkg_owned"
+        assert media_buy.media_buy_id == "mb_owner"
+
+    def test_returns_none_for_another_principals_package(self, integration_db):
+        """The #2417 regression: the package exists in the tenant, on someone else's buy."""
+        from src.core.database.repositories.media_buy import MediaBuyRepository
+        from tests.factories import MediaBuyFactory, MediaPackageFactory, PrincipalFactory, TenantFactory
+
+        with BareIntegrationEnv() as env:
+            tenant = TenantFactory(tenant_id="pkg_scope_cross")
+            principal_a = PrincipalFactory(tenant=tenant, principal_id="prin_a")
+            PrincipalFactory(tenant=tenant, principal_id="prin_b")
+            buy_a = MediaBuyFactory(tenant=tenant, principal=principal_a, media_buy_id="mb_a")
+            MediaPackageFactory(media_buy=buy_a, package_id="pkg_example_a")
+            session = env.get_session()
+            repo = MediaBuyRepository(session, "pkg_scope_cross")
+            as_b = repo.find_package_with_media_buy("pkg_example_a", "prin_b")
+            as_a = repo.find_package_with_media_buy("pkg_example_a", "prin_a")
+
+        assert as_b is None, "principal B must not resolve principal A's package"
+        assert as_a is not None, "principal A still resolves their own package"
+
+    def test_returns_none_for_a_package_that_does_not_exist(self, integration_db):
+        from src.core.database.repositories.media_buy import MediaBuyRepository
+        from tests.factories import PrincipalFactory, TenantFactory
+
+        with BareIntegrationEnv() as env:
+            tenant = TenantFactory(tenant_id="pkg_scope_missing")
+            PrincipalFactory(tenant=tenant, principal_id="prin_missing")
+            session = env.get_session()
+            repo = MediaBuyRepository(session, "pkg_scope_missing")
+            result = repo.find_package_with_media_buy("pkg_absent", "prin_missing")
+
+        assert result is None
+
+
 # ---------------------------------------------------------------------------
 # MediaBuy.packages relationship
 # ---------------------------------------------------------------------------
@@ -492,3 +548,15 @@ class TestIdempotencyKeyLookup:
             # account-scoped row (the silent narrowing the threading prevents).
             assert repo.get_by_id_or_idempotency_key(idem_key, principal_id) is None
             assert repo.get_by_id_or_idempotency_key(idem_key, principal_id, account_id="other") is None
+
+
+class TestDeleteTenant:
+    """The teardown helper the fixtures above call."""
+
+    def test_deletes_a_tenant_whose_package_holds_a_creative_assignment(self, bound_factory_session):
+        """An assignment references its package, so the helper deletes it before the package."""
+        tenant_id = CreativeAssignmentFactory().tenant_id
+
+        delete_tenant(tenant_id)
+
+        assert not any(tenant_row_counts(bound_factory_session, tenant_id).values())

@@ -28,24 +28,32 @@ from __future__ import annotations
 import logging
 import warnings
 from collections.abc import Collection, Mapping
+from contextlib import AbstractContextManager
 from datetime import UTC, datetime
 from types import TracebackType
 from typing import Any, ClassVar, Self
 
 from sqlalchemy.orm import Session
 
-from src.core.database.database_session import get_db_session
+from src.core.database.database_session import get_db_session, get_separate_session
 from src.core.database.repositories.account import AccountRepository
+from src.core.database.repositories.adapter_config import AdapterConfigRepository
+from src.core.database.repositories.audit_log import AuditLogRepository
 from src.core.database.repositories.creative import CreativeAssignmentRepository, CreativeRepository
 from src.core.database.repositories.currency_limit import CurrencyLimitRepository
 from src.core.database.repositories.effects import begin_effects, drain_after_commit, end_effects
+from src.core.database.repositories.gam_inventory import GAMInventoryRepository
 from src.core.database.repositories.idempotency_attempt import IdempotencyAttemptRepository
 from src.core.database.repositories.media_buy import MediaBuyRepository
+from src.core.database.repositories.principal import PrincipalRepository
 from src.core.database.repositories.product import OfferedProduct, ProductRepository, offered_products
 from src.core.database.repositories.publisher import PublisherRepository
 from src.core.database.repositories.push_notification_config import PushNotificationConfigRepository
 from src.core.database.repositories.signing_key import SigningKeyRepository
+from src.core.database.repositories.sync_job import SyncJobRepository
 from src.core.database.repositories.tenant_config import TenantConfigRepository
+from src.core.database.repositories.tenant_lookup import TenantLookupRepository
+from src.core.database.repositories.tenant_provisioning import TenantProvisioningRepository
 from src.core.database.repositories.workflow import WorkflowRepository
 
 logger = logging.getLogger(__name__)
@@ -110,8 +118,12 @@ class BaseUoW:
         """Deprecated setter — only used by tests that mock uow.session."""
         self._session = value
 
+    def _open_session(self) -> AbstractContextManager[Session]:
+        """The session this unit runs on: the thread's scoped session (:func:`get_db_session`)."""
+        return get_db_session()
+
     def __enter__(self) -> Self:
-        self._session_cm = get_db_session()
+        self._session_cm = self._open_session()
         self._session = self._session_cm.__enter__()
         begin_effects(self._session, preview=self._dry_run)
         self._init_repos()
@@ -253,6 +265,9 @@ class MediaBuyUoW(_OffersProducts, BaseUoW):
     # The approval writer completes the buyer's create_media_buy task in the same
     # transaction as the buy's post-approval status.
     workflows: WorkflowRepository | None
+    # The tenant's adapter_config row, read on this unit's session so building the adapter
+    # inside the unit opens no session of its own (``build_adapter``, #2647).
+    adapter_configs: AdapterConfigRepository | None
 
     def _init_repos(self) -> None:
         assert self._session is not None
@@ -264,6 +279,7 @@ class MediaBuyUoW(_OffersProducts, BaseUoW):
         self.assignments = CreativeAssignmentRepository(self._session, self._tenant_id)
         self.currency_limits = CurrencyLimitRepository(self._session, self._tenant_id)
         self.idempotency_attempts = IdempotencyAttemptRepository(self._session, self._tenant_id)
+        self.adapter_configs = AdapterConfigRepository(self._session, self._tenant_id)
 
     def _clear_repos(self) -> None:
         self.media_buys = None
@@ -274,6 +290,7 @@ class MediaBuyUoW(_OffersProducts, BaseUoW):
         self.currency_limits = None
         self.idempotency_attempts = None
         self.workflows = None
+        self.adapter_configs = None
 
 
 class ProductUoW(_OffersProducts, BaseUoW):
@@ -323,7 +340,9 @@ class WorkflowUoW(BaseUoW):
 class TenantConfigUoW(BaseUoW):
     """Unit of Work for tenant configuration reads.
 
-    Wraps a database session and provides a tenant-scoped TenantConfigRepository.
+    Wraps a database session and provides a tenant-scoped TenantConfigRepository, and the
+    tenant's audit log for a settings page that shows what its configuration did (the
+    Policy page's recent policy checks).
     Auto-commits on clean exit, rolls back on exception.
 
     Args:
@@ -331,13 +350,33 @@ class TenantConfigUoW(BaseUoW):
     """
 
     tenant_config: TenantConfigRepository | None
+    audit_logs: AuditLogRepository | None
 
     def _init_repos(self) -> None:
         assert self._session is not None
         self.tenant_config = TenantConfigRepository(self._session, self._tenant_id)
+        self.audit_logs = AuditLogRepository(self._session, self._tenant_id)
 
     def _clear_repos(self) -> None:
         self.tenant_config = None
+        self.audit_logs = None
+
+
+class PrincipalUoW(BaseUoW):
+    """Unit of Work for reading a tenant's principals (advertisers).
+
+    Args:
+        tenant_id: Tenant scope for all repository queries.
+    """
+
+    principals: PrincipalRepository | None
+
+    def _init_repos(self) -> None:
+        assert self._session is not None
+        self.principals = PrincipalRepository(self._session, self._tenant_id)
+
+    def _clear_repos(self) -> None:
+        self.principals = None
 
 
 class AccountUoW(BaseUoW):
@@ -535,3 +574,101 @@ class PublisherUoW(BaseUoW):
         "publishers": PublisherRepository,
         "tenant_config": TenantConfigRepository,
     }
+
+
+class SyncJobUoW(BaseUoW):
+    """Unit of Work for one step of a tenant's sync job: start it, mark it running, complete it, or fail it.
+
+    A sync is a sequence of these units, never one unit around its work: every unit shares
+    the thread's scoped session, so a unit opened inside another closes the outer one's
+    session (``src.services.sync_jobs.recording_job_failure``). The adapter config is here for
+    the adapter type a new job records.
+
+    Args:
+        tenant_id: Tenant scope for all repository queries.
+    """
+
+    sync_jobs: SyncJobRepository | None
+    adapter_config: AdapterConfigRepository | None
+
+    _REPOSITORIES: ClassVar[Mapping[str, type]] = {
+        "sync_jobs": SyncJobRepository,
+        "adapter_config": AdapterConfigRepository,
+    }
+
+
+class GAMInventoryUoW(BaseUoW):
+    """Unit of Work for writing what a GAM sync discovered as a tenant's inventory.
+
+    The repository commits each batch on this unit's session, so a large inventory is
+    never one transaction; this unit commits what follows the last batch.
+
+    Args:
+        tenant_id: Tenant scope for all repository queries.
+    """
+
+    inventory: GAMInventoryRepository | None
+
+    _REPOSITORIES: ClassVar[Mapping[str, type]] = {"inventory": GAMInventoryRepository}
+
+
+class AuditUoW(BaseUoW):
+    """Unit of Work for the audit trail, on a session and a transaction of its own.
+
+    An audit record is written while the request that made the call holds its own unit
+    open, and it must stay recorded when that request is refused. On the thread's scoped
+    session it would run on the open unit's session: its commit would release what that
+    unit had flushed, and its exit would close that unit's session (#1644). This unit
+    therefore opens its own session, so its commit records the audit record alone and its
+    exit leaves the caller's unit as it was. The tenant row is read here too, for the
+    notice that follows a record.
+
+    Args:
+        tenant_id: Tenant scope for all repository queries.
+    """
+
+    audit_logs: AuditLogRepository | None
+    tenant_config: TenantConfigRepository | None
+
+    _REPOSITORIES: ClassVar[Mapping[str, type]] = {
+        "audit_logs": AuditLogRepository,
+        "tenant_config": TenantConfigRepository,
+    }
+
+    def _open_session(self) -> AbstractContextManager[Session]:
+        return get_separate_session()
+
+
+class TenantProvisioningUoW(BaseUoW):
+    """Unit of Work that creates one tenant: its own rows, first principal, publishers and catalogue.
+
+    ``tenant_id`` is the tenant being created, which does not exist when the unit opens.
+    ``tenants`` is the cross-tenant lookup for the checks that must pass first (no tenant
+    yet, or no tenant holding the new one's keys), so the check and the writes share one
+    transaction (``src/services/tenant_provisioning.py``).
+
+    Args:
+        tenant_id: The tenant to create.
+    """
+
+    tenants: TenantLookupRepository | None
+    provisioning: TenantProvisioningRepository | None
+    principals: PrincipalRepository | None
+    publishers: PublisherRepository | None
+    products: ProductRepository | None
+
+    _REPOSITORIES: ClassVar[Mapping[str, type]] = {
+        "provisioning": TenantProvisioningRepository,
+        "principals": PrincipalRepository,
+        "publishers": PublisherRepository,
+        "products": ProductRepository,
+    }
+
+    def _init_repos(self) -> None:
+        super()._init_repos()
+        assert self._session is not None
+        self.tenants = TenantLookupRepository(self._session)
+
+    def _clear_repos(self) -> None:
+        super()._clear_repos()
+        self.tenants = None
