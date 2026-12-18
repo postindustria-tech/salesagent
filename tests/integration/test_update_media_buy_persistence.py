@@ -13,6 +13,9 @@ import pytest
 
 from src.core.database.database_session import get_db_session
 from src.core.database.models import (
+    Account as ModelAccount,
+)
+from src.core.database.models import (
     CurrencyLimit,
     MediaBuy,
     Tenant,
@@ -87,6 +90,10 @@ def test_tenant_setup(integration_db):
         )
         session.add(currency_limit)
 
+        # The account the update names, and the one the persisted buy is booked on: an update
+        # of a buy of another account is answered MEDIA_BUY_NOT_FOUND.
+        session.add(ModelAccount(tenant_id=tenant_id, account_id=_ACCOUNT_ID, name="Test Account", status="active"))
+
         session.commit()
 
     yield {
@@ -98,6 +105,7 @@ def test_tenant_setup(integration_db):
     # Cleanup
     with get_db_session() as session:
         session.query(MediaBuy).filter_by(tenant_id=tenant_id).delete()
+        session.query(ModelAccount).filter_by(tenant_id=tenant_id).delete()
         session.query(CurrencyLimit).filter_by(tenant_id=tenant_id).delete()
         session.query(ModelPrincipal).filter_by(tenant_id=tenant_id).delete()
         session.query(Tenant).filter_by(tenant_id=tenant_id).delete()
@@ -133,6 +141,7 @@ def test_update_media_buy_with_database_persisted_buy(test_tenant_setup):
             budget=1000.0,
             currency="USD",
             raw_request={},
+            account_id=_ACCOUNT_ID,
         )
         session.add(media_buy)
         session.commit()
