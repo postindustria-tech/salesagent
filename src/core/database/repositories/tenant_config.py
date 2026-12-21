@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql import func
 
 from src.core.database.jsonb_append import jsonb_list
-from src.core.database.models import AdapterConfig, Tenant, User, UserRole
+from src.core.database.models import AdapterConfig, PublisherToken, Tenant, User, UserRole
 from src.core.database.repositories.base import Repository
 from src.core.domain_config import get_super_admin_domain
 from src.core.http_utils import authorized_domain
@@ -229,6 +229,33 @@ class TenantConfigRepository(Repository):
         """The tenant's active user with *email* (compared lower-cased), or None."""
         stmt = select(User).filter_by(tenant_id=self._tenant_id, email=email.lower(), is_active=True)
         return self._session.scalars(stmt).first()
+
+    # Publisher MCP tokens: one per user, personal
+    # ------------------------------------------------------------------
+
+    def get_publisher_token(self, user_id: str) -> PublisherToken | None:
+        """The publisher MCP token row of the tenant's user *user_id*, or None when they hold none."""
+        stmt = select(PublisherToken).filter_by(tenant_id=self._tenant_id, user_id=user_id)
+        return self._session.scalars(stmt).first()
+
+    def issue_publisher_token(self, user_id: str) -> tuple[PublisherToken, str]:
+        """Give the tenant's user *user_id* a new publisher MCP token: the row, and the plaintext to show once.
+
+        A user holds one token, so issuing again rotates it: the old token stops working on commit.
+        """
+        row = self.get_publisher_token(user_id)
+        if row is None:
+            row = PublisherToken(tenant_id=self._tenant_id, user_id=user_id)
+            self._session.add(row)
+        return row, row.set_fresh_token()
+
+    def revoke_publisher_token(self, user_id: str) -> bool:
+        """Delete the publisher MCP token of the tenant's user *user_id*. False when they held none."""
+        row = self.get_publisher_token(user_id)
+        if row is None:
+            return False
+        self._session.delete(row)
+        return True
 
     def _get_user(self, user_id: str) -> User | None:
         stmt = select(User).filter_by(tenant_id=self._tenant_id, user_id=user_id)

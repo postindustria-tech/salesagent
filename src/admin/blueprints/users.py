@@ -10,10 +10,11 @@ from src.admin.auth_utils import is_email_shaped
 from src.admin.form_validation import json_object_body, required_values
 from src.admin.utils import require_tenant_access
 from src.admin.utils.audit_decorator import log_admin_action, record_admin_action_failure
+from src.admin.utils.helpers import role_permits, session_caller_email
 from src.core.database.database_session import get_db_session
 from src.core.database.integrity import resolve_or_write
 from src.core.database.models import Tenant, TenantAuthConfig, User, UserRole
-from src.core.database.repositories.tenant_config import UserChange
+from src.core.database.repositories.tenant_config import TenantConfigRepository, UserChange
 from src.core.database.repositories.uow import TenantConfigUoW
 from src.core.operator_errors import StateConflict, TenantNotFound
 
@@ -42,6 +43,21 @@ class SSONotEnabled(StateConflict):
     """Setup mode is disabled only once the tenant's SSO is configured and enabled."""
 
     MESSAGE = "SSO must be configured and enabled before disabling setup mode"
+
+
+class PublisherTokenNeedsWriteRole(StateConflict):
+    """A publisher MCP token is held only by a role that may write in the admin pages."""
+
+    MESSAGE = "Your role is read-only, so it cannot hold a personal token. Ask an admin for a higher role."
+
+
+class NoTenantUserForSession(StateConflict):
+    """A publisher MCP token belongs to a user of the tenant, and this session is not one."""
+
+    MESSAGE = (
+        "Your session is not a user of this tenant, so it cannot hold a personal token. "
+        "Sign in as a user of this tenant."
+    )
 
 
 # What each role may do, for the Users page's role pickers. One entry per UserRole,
@@ -107,6 +123,29 @@ def list_users(tenant_id):
             f"list_users: tenant={tenant_id}, oidc_enabled={oidc_enabled}, auth_setup_mode={tenant.auth_setup_mode}"
         )
 
+        # The signed-in user's own publisher MCP token, for the section at the top of the page.
+        # A super admin is not a user of the tenant and cannot hold one.
+        # The page already holds the tenant's users, so the session's user is read from them: the same
+        # match as TenantConfigRepository.get_active_user_by_email, without a second query.
+        caller_email = session_caller_email().lower()
+        session_user = next((user for user in users if user.email == caller_email and user.is_active), None)
+        own_token = (
+            TenantConfigRepository(db_session, tenant_id).get_publisher_token(session_user.user_id)
+            if session_user
+            else None
+        )
+        publisher_token = (
+            {
+                "prefix": own_token.token_prefix,
+                "created_at": own_token.created_at,
+                "expires_at": own_token.expires_at,
+                "last_used_at": own_token.last_used_at,
+                "expired": own_token.expires_at <= datetime.now(UTC),
+            }
+            if own_token
+            else None
+        )
+
         return render_template(
             "users.html",
             tenant=tenant,
@@ -117,7 +156,61 @@ def list_users(tenant_id):
             auth_setup_mode=tenant.auth_setup_mode,
             oidc_enabled=oidc_enabled,
             role_descriptions=ROLE_DESCRIPTIONS,
+            can_hold_publisher_token=session_user is not None,
+            can_write_publisher_token=session_user is not None and _may_hold_publisher_token(session_user.role),
+            publisher_token=publisher_token,
         )
+
+
+def _may_hold_publisher_token(role: str) -> bool:
+    """Whether a user with *role* may hold a publisher MCP token: the roles that may write in the admin pages."""
+    return role_permits(role, "POST")
+
+
+def _session_user_or_refuse(uow: TenantConfigUoW, tenant_id: str) -> User:
+    """The tenant's active user of the signed-in session; refused when the session has none (a super admin)."""
+    assert uow.tenant_config is not None
+    user = uow.tenant_config.get_active_user_by_email(session_caller_email())
+    if user is None:
+        raise NoTenantUserForSession(f"Session without a user row asked for a publisher token of tenant {tenant_id}")
+    return user
+
+
+@users_bp.route("/publisher-token", methods=["POST"])
+@require_tenant_access()
+@log_admin_action("issue_publisher_token")
+def issue_publisher_token(tenant_id):
+    """Create the signed-in user's publisher MCP token, or rotate it. The token is in the response, once.
+
+    The token is personal and carries no more than the user's own role. A viewer is refused
+    by the access check, as on every write in the admin pages.
+    """
+    with TenantConfigUoW(tenant_id) as uow:
+        user = _session_user_or_refuse(uow, tenant_id)
+        # A super admin passes the access check whatever role their user row holds.
+        if not _may_hold_publisher_token(user.role):
+            raise PublisherTokenNeedsWriteRole(f"Read-only user asked for a publisher token of tenant {tenant_id}")
+        row, token = uow.tenant_config.issue_publisher_token(user.user_id)
+        response = jsonify(
+            {
+                "success": True,
+                "token": token,
+                "token_prefix": row.token_prefix,
+                "expires_at": row.expires_at.isoformat(),
+            }
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@users_bp.route("/publisher-token", methods=["DELETE"])
+@require_tenant_access()
+@log_admin_action("revoke_publisher_token")
+def revoke_publisher_token(tenant_id):
+    """Delete the signed-in user's publisher MCP token. It stops working on commit."""
+    with TenantConfigUoW(tenant_id) as uow:
+        revoked = uow.tenant_config.revoke_publisher_token(_session_user_or_refuse(uow, tenant_id).user_id)
+    return jsonify({"success": True, "revoked": revoked})
 
 
 @users_bp.route("/add", methods=["POST"])
@@ -194,6 +287,8 @@ def toggle_user(tenant_id, user_id):
     with TenantConfigUoW(tenant_id) as uow:
         assert uow.tenant_config is not None
         change = uow.tenant_config.toggle_user_active(user_id)
+        if change.outcome == "changed" and not change.is_active:
+            uow.tenant_config.revoke_publisher_token(user_id)
     _flash_user_change(change, f"User {change.email} {'activated' if change.is_active else 'deactivated'}")
 
     return redirect(url_for("users.list_users", tenant_id=tenant_id))
@@ -212,6 +307,8 @@ def update_role(tenant_id, user_id):
     with TenantConfigUoW(tenant_id) as uow:
         assert uow.tenant_config is not None
         change = uow.tenant_config.set_user_role(user_id, UserRole(new_role))
+        if change.outcome == "changed" and not _may_hold_publisher_token(new_role):
+            uow.tenant_config.revoke_publisher_token(user_id)
     _flash_user_change(change, f"User {change.email} role updated to {new_role}")
 
     return redirect(url_for("users.list_users", tenant_id=tenant_id))

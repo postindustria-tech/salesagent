@@ -44,6 +44,15 @@ def mint_api_key() -> str:
     return f"sk_{secrets.token_urlsafe(_ENTROPY_BYTES)}"
 
 
+def mint_publisher_token() -> str:
+    """A fresh publisher token: ``pub_`` and 32 URL-safe random bytes.
+
+    It authenticates one admin-UI user at the publisher MCP server. The prefix keeps it apart
+    from a buyer token, so each server can refuse the other kind before any lookup.
+    """
+    return f"pub_{secrets.token_urlsafe(_ENTROPY_BYTES)}"
+
+
 def hash_token(token: str) -> str:
     """The stored form of *token*: hex SHA-256 of its UTF-8 bytes."""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
