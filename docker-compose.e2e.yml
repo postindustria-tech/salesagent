@@ -109,7 +109,15 @@ services:
       # against api.anthropic.com and letting the consumer fail open.
       ANTHROPIC_BASE_URL: http://scripted-llm:8080
       SUPER_ADMIN_EMAILS: ${SUPER_ADMIN_EMAILS:-}
+      # The operator's own domain, which no tenant may authorize.
+      # BR-ADMIN-OPERATOR-REFUSALS.feature and tests/ui/test_admin_error_answers.py name
+      # this value, so the three change together.
+      SUPER_ADMIN_DOMAIN: "operator.bdd-refusals.example"
       ADCP_TESTING: ${ADCP_TESTING:-true}
+      # The status-sweep scenarios run their own tick. At the 60-second default the
+      # server's scheduler can flip the unpoisoned siblings first, and the scenario
+      # then reports "1 updated, 1 errors". A day keeps that loop out of the run.
+      MEDIA_BUY_STATUS_CHECK_INTERVAL: "86400"
       FLASK_SECRET_KEY: "${FLASK_SECRET_KEY:-adcp-test-stack-session-signing-key}"
       # ─── Outbound egress escape hatch — TEST STACK ONLY ─────────────────────
       # The seam (src/core/security/outbound_http.py) refuses non-https schemes
@@ -165,6 +173,10 @@ services:
       # network resolves to a bridge address, so ALLOW_PRIVATE has to stay open
       # regardless, and opening it relaxes exactly those flags.
       ADCP_OUTBOUND_ALLOW_PRIVATE: "true"
+      # A GAM call refused for quota is retried after 1 s, then 2, 4 and 8, rather than
+      # production's 5 s start, within the 20 s budget: the scenario's HTTP client gives a
+      # request 30 s, and the suite's parallel workers share one network's quota.
+      GAM_QUOTA_BACKOFF_BASE_SECONDS: "1"
       # (SSL_CERT_FILE for this service is set ONCE, below, next to the signing
       # KEK — see that block. Both branches added the key here independently and
       # a second copy would be a duplicate mapping key.)
@@ -206,7 +218,6 @@ services:
       # origin a reference must be recognized by and rerouted from.
       CREATIVE_AGENT_URL: https://creative-agent.adcp.test:8443/api/creative-agent/mcp
       CREATIVE_AGENT_ORIGIN: https://creative.adcontextprotocol.org
-      CREATE_DEMO_TENANT: "true"
       # The LIVE server needs the same signing KEK the dev stack has (#1291 D1).
       # A scenario's Given mints a tenant signing key through production, which
       # stores the private PEM encrypted under this KEK; the server then has to
@@ -369,30 +380,18 @@ services:
       # request while compliance/universal/read-tool-idempotency.yaml requires sellers to
       # TOLERATE fields they do not declare. Under development strictness the five read tools
       # answered INVALID_REQUEST to it. That need is now stated outright.
-      #
-      # What it must NOT claim is production, because `SigningSettings` refuses a
-      # `counterparty_registry` and both override maps under any production signal — and it
-      # is right to. The conformance corpus PUBLISHES the private keys of the keyids
-      # registered below (`_private_d_for_test_only` in keys.json), so a production
-      # deployment trusting them would let anyone at all sign as a registered counterparty.
-      # Claiming production here would mean either losing the relaxations (and with them
-      # every stateful vector) or weakening that refusal for every real deployment.
       ENVIRONMENT: conformance
       ADCP_PYDANTIC_EXTRA_MODE: ignore
-      # The signed-requests test-kit contract
-      # (dist/compliance/3.1.1/test-kits/signed-requests-runner.yaml), DERIVED by
-      # scripts/setup/storyboard_signing.py from the vendored keys.json and the kit's own
-      # numbers, and exported by scripts/test-stack.sh before `compose up`. Never literals
-      # here: three of the four carry key material or a graded threshold, and a copy in YAML
-      # is a 401 on every positive vector the day the corpus is re-vendored.
+      # The one deployment setting of the signed-requests test-kit contract
+      # (dist/compliance/<pin>/test-kits/signed-requests-runner.yaml): the pre-revoked keyid
+      # for vector 017, DERIVED by scripts/setup/storyboard_signing.py and exported by
+      # scripts/test-stack.sh before `compose up`. Every other precondition (the accepted
+      # JWKS, the replay cap and TTL, the onboarded keyids) is database state the
+      # storyboard seed writes on the test counterparty's principal.
       #
       # Empty when the stack is brought up some other way, which `env_ignore_empty` on
-      # SigningSettings reads as unset — that agent simply grades nothing signed rather than
-      # failing to boot.
-      ADCP_SIGNING_COUNTERPARTY_REGISTRY: ${ADCP_SIGNING_COUNTERPARTY_REGISTRY:-}
+      # SigningSettings reads as unset.
       ADCP_SIGNING_REVOKED_KEYIDS: ${ADCP_SIGNING_REVOKED_KEYIDS:-}
-      ADCP_SIGNING_PER_KEYID_CAP_OVERRIDES: ${ADCP_SIGNING_PER_KEYID_CAP_OVERRIDES:-}
-      ADCP_SIGNING_REPLAY_TTL_OVERRIDES: ${ADCP_SIGNING_REPLAY_TTL_OVERRIDES:-}
 
   proxy:
     image: nginx:stable
@@ -860,7 +859,6 @@ services:
       # runs `uv sync` against real pypi.org during tox provisioning, which
       # needs the public roots this combined file still carries.
       SSL_CERT_FILE: /app/.test-tls/combined-ca.pem
-      CREATE_SAMPLE_DATA: "true"
       DELIVERY_WEBHOOK_INTERVAL: "5"
       # The source is bind-mounted, so the host's in-tree __pycache__ comes with
       # it — and those .pyc embed host absolute paths in co_filename, which makes
@@ -886,8 +884,23 @@ services:
       # to prevent. Measured live: run innet_020926_1010 wrote its sessions to
       # the fallback path, not the per-run one.
       BDD_LIVENESS_SESSIONS: "${BDD_LIVENESS_SESSIONS:-}"
+      # Where every tox env writes its JSON report (tox.ini, {env:SUITE_REPORT_DIR:...}).
+      # run_all_tests.sh points it at its per-run results directory on the bind mount, so
+      # a finished suite's report survives a dead supervisor or daemon (cassini-aixo). The
+      # default is the container's own {toxworkdir}, never empty: an empty value would
+      # put every report at /<suite>.json.
+      SUITE_REPORT_DIR: "${SUITE_REPORT_DIR:-/app/.tox}"
       GEMINI_API_KEY: ${GEMINI_API_KEY:-test_key}
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:-PEg0SNGQyvzi4Nft-ForSzK8AGXyhRtql1MgoUsfUHk=}  # TEST ONLY — never use in production
+      # The Google Ad Manager network the GAM tests run against (ToolingSettings.gam_suite_network),
+      # passed through from the host that run_all_tests.sh's preflight checked. No default:
+      # unset here, the GAM tests fail naming the setting. A key FILE is mounted below and
+      # named by its in-container path; the server never reads any of these.
+      GAM_SERVICE_ACCOUNT_JSON: "${GAM_SERVICE_ACCOUNT_JSON:-}"
+      GAM_SERVICE_ACCOUNT_KEY_FILE: "${GAM_SERVICE_ACCOUNT_KEY_FILE:+/run/gam-service-account.json}"
+      GAM_SUITE_NETWORK_CODE: "${GAM_SUITE_NETWORK_CODE:-}"
+      GAM_SUITE_ADVERTISER_ID: "${GAM_SUITE_ADVERTISER_ID:-}"
+      GAM_SUITE_AD_UNIT_IDS: "${GAM_SUITE_AD_UNIT_IDS:-}"
     depends_on:
       postgres:
         condition: service_healthy
@@ -910,6 +923,9 @@ services:
       - single-request-reopen
     volumes:
       - .:/app
+      # The GAM service-account key file, when the host names one (GAM_SERVICE_ACCOUNT_KEY_FILE
+      # above). /dev/null stands in when it names none, and the variable is then unset in here.
+      - ${GAM_SERVICE_ACCOUNT_KEY_FILE:-/dev/null}:/run/gam-service-account.json:ro
       # Restored with the removal of the `user:` pin above (Aug 2026), matching
       # main. It had been dropped because a fresh named volume's mountpoint is
       # created root:root by the daemon before the container process starts,
@@ -920,14 +936,10 @@ services:
       # over -- which is the same principle ADCP_LOG_DIR applies to the server's
       # logs above.
       #
-      # LOAD-BEARING, and not only for ownership: run_all_tests.sh reads the
-      # per-suite JSON reports OUT of this volume
-      # (`docker run -v "${COMPOSE_PROJECT_NAME}_tox_data:/t:ro" ... cp /t/*.json`).
-      # Remove the mount and that extraction silently copies whatever stale
-      # ./.tox JSON the host happens to hold, emitting a fresh timestamped
-      # results directory full of a PREVIOUS run's green numbers -- observed
-      # live on two runs that executed zero suites. The mount and that
-      # extraction have to move together.
+      # Reports do NOT live here. The volume is deleted by the runner's
+      # `down -v`, and a report left in it was lost whenever the supervisor died
+      # before copying it out (cassini-cuhw). Each env writes its report to
+      # SUITE_REPORT_DIR above instead, on the bind mount.
       - tox_data:/app/.tox  # keep tox envs off the bind-mounted host tree
     working_dir: /app
     # venv lives at /opt/venv (UV_PROJECT_ENVIRONMENT in Dockerfile.test), outside
@@ -1096,7 +1108,7 @@ networks:
   # succeeds once and the SECOND stack on the box fails with "Pool overlaps with
   # other one on this address space" — even for a /28 inside the held /24. This
   # repo runs stacks concurrently BY DESIGN (scripts/test-stack.sh sets
-  # COMPOSE_PROJECT_NAME="adcp-test-$$"), so the allocator hands each stack a
+  # a per-run COMPOSE_PROJECT_NAME="adcp-test-<random>"), so the allocator hands each stack a
   # DISJOINT slice the same way it hands out host ports.
   #
   # SIZED FROM THE PEAK CONTAINER COUNT, not guessed. A full run is NOT the 8

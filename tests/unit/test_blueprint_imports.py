@@ -14,18 +14,16 @@ class TestBlueprintSQLAlchemyImports:
     """Test SQLAlchemy imports across all blueprints."""
 
     def test_api_blueprint_imports(self):
-        """Validate api.py has required SQLAlchemy imports."""
+        """Validate api.py can be imported (its health probe uses check_database_health, not text)."""
         from src.admin.blueprints import api
 
-        # func() aggregates left api.py when its counting queries moved into
-        # repositories; text is the one SQLAlchemy name the module still calls.
-        assert hasattr(api, "text"), "Missing required import: text from sqlalchemy"
+        assert hasattr(api, "api_bp"), "Missing api_bp blueprint"
 
     def test_core_blueprint_imports(self):
-        """Validate core.py has required SQLAlchemy imports."""
+        """Validate core.py can be imported (its health probe uses check_database_health, not text)."""
         from src.admin.blueprints import core
 
-        assert hasattr(core, "text"), "Missing required import: text from sqlalchemy"
+        assert hasattr(core, "core_bp"), "Missing core_bp blueprint"
 
     def test_creatives_blueprint_imports(self):
         """Validate creatives.py can be imported (all queries routed through repos)."""
@@ -199,7 +197,7 @@ class TestImportRegressionPrevention:
         blueprints = Path("src/admin/blueprints")
         callers = []
         for path in sorted(blueprints.glob("*.py")):
-            tree = ast.parse(path.read_text())
+            tree = ast.parse(path.read_text(encoding="utf-8"))
             calls_or = any(
                 isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "or_"
                 for node in ast.walk(tree)

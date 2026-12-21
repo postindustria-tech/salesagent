@@ -19,11 +19,15 @@ from tests.factories.account import (
 )
 from tests.factories.core import (
     AdapterConfigFactory,
+    AdvertisingPolicyFactory,
     CreativeAgentFactory,
     CurrencyLimitFactory,
     GAMInventoryFactory,
+    GAMLineItemFactory,
+    GAMOrderFactory,
     PropertyTagFactory,
     SignalsAgentFactory,
+    SyncJobFactory,
     TenantFactory,
 )
 from tests.factories.creative import (
@@ -38,7 +42,7 @@ from tests.factories.format import FormatFactory, FormatIdFactory
 from tests.factories.inventory_profile import InventoryProfileFactory
 from tests.factories.media_buy import GetMediaBuysMediaBuyFactory, MediaBuyFactory, MediaPackageFactory
 from tests.factories.metrics import FormatPerformanceMetricsFactory
-from tests.factories.principal import PrincipalFactory
+from tests.factories.principal import PrincipalFactory, PrincipalSigningKeyidFactory
 from tests.factories.product import (
     PricingOptionFactory,
     PricingOptionRequestFactory,
@@ -63,8 +67,8 @@ from tests.factories.targeting import (
     PropertyListReferenceFactory,
     TargetingFactory,
 )
-from tests.factories.user import TenantAuthConfigFactory, UserFactory
-from tests.factories.webhook import PushNotificationConfigFactory, WebhookTaskContextFactory
+from tests.factories.user import TenantAuthConfigFactory, TenantManagementConfigFactory, UserFactory
+from tests.factories.webhook import PushNotificationConfigFactory, WebhookDeliveryLogFactory, WebhookTaskContextFactory
 from tests.factories.workflow import ContextFactory, ObjectWorkflowMappingFactory, WorkflowStepFactory
 
 # Only SQLAlchemyModelFactory subclasses belong here: the harness rebinds
@@ -80,23 +84,29 @@ ALL_FACTORIES = [
     AdapterConfigFactory,
     CurrencyLimitFactory,
     GAMInventoryFactory,
+    GAMLineItemFactory,
+    GAMOrderFactory,
     PropertyTagFactory,
     PublisherFactory,
     CreativeAgentFactory,
     SignalsAgentFactory,
+    SyncJobFactory,
     PrincipalFactory,
+    PrincipalSigningKeyidFactory,
     InventoryProfileFactory,
     ProductFactory,
     PricingOptionFactory,
     MediaBuyFactory,
     MediaPackageFactory,
     PushNotificationConfigFactory,
+    WebhookDeliveryLogFactory,
     DeliverySimulationConfigFactory,
     CreativeFactory,
     CreativeAssignmentFactory,
     FormatPerformanceMetricsFactory,
     UserFactory,
     TenantAuthConfigFactory,
+    TenantManagementConfigFactory,
     SigningKeyFactory,
     ContextFactory,
     WorkflowStepFactory,
@@ -108,6 +118,7 @@ __all__ = [
     "OMIT",
     "AccountFactory",
     "AdapterConfigFactory",
+    "AdvertisingPolicyFactory",
     "AgentAccountAccessFactory",
     "BusinessEntityFactory",
     "CollectionListReferenceFactory",
@@ -128,6 +139,8 @@ __all__ = [
     "ListCreativeFormatsRequestFactory",
     "CurrencyLimitFactory",
     "GAMInventoryFactory",
+    "GAMLineItemFactory",
+    "GAMOrderFactory",
     "FormatPerformanceMetricsFactory",
     "FrequencyCapFactory",
     "MediaBuyFactory",
@@ -136,6 +149,7 @@ __all__ = [
     "PricingOptionFactory",
     "PricingOptionRequestFactory",
     "PrincipalFactory",
+    "PrincipalSigningKeyidFactory",
     "ProductFactory",
     "StoredPlacementFactory",
     "PropertyListReferenceFactory",
@@ -146,10 +160,13 @@ __all__ = [
     "SigningKeyFactory",
     "SyncAccountsRequestFactory",
     "SyncCreativesRequestFactory",
+    "SyncJobFactory",
     "TargetingFactory",
     "TenantAuthConfigFactory",
+    "TenantManagementConfigFactory",
     "TenantFactory",
     "UserFactory",
+    "WebhookDeliveryLogFactory",
     "WebhookTaskContextFactory",
     "ContextFactory",
     "WorkflowStepFactory",

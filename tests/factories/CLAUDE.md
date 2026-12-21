@@ -24,7 +24,12 @@ directory and what the gaps cost.
   that derives one from the other invents a shape constraint on the id, which then needs
   normalization, a rule, and workarounds — and the bug that started it was two derivations of
   one value disagreeing.
-- **`mint()` RECORDS a value as test-generated; it does not generate one.**
+- **`mint()` RECORDS a value as test-generated; it does not generate one.** `mint_id(prefix)`
+  does both. The BDD steps, the harness and the factories take every `<prefix>_<hex>` id from
+  it, so an id stays unique in a database that outlives the test, such as the e2e stack's.
+- **Build a parent only when no id names it.** A factory whose parent a caller can name by id
+  subclasses `ParentRowsFactory` and declares that parent as a `ParentRow`; the contract is on
+  `ParentRow` and `ParentRowsFactory` in `core.py`.
 
 ## Multi-row facts belong in a seeder, not in each caller
 
@@ -39,9 +44,9 @@ signature, is how one of them comes to seed the row without the join.
 
 ## The gap that forces `session.add()`
 
-15 of 39 ORM models have no factory: `AuditLog`, `Context`, `CreativeReview`, `GAMLineItem`,
+12 of 39 ORM models have no factory: `AuditLog`, `Context`, `CreativeReview`, `GAMLineItem`,
 `GAMOrder`, `IdempotencyAttempt`, `ObjectWorkflowMapping`, `ProductInventoryMapping`,
-`Strategy`, `StrategyState`, `SyncJob`, `TenantManagementConfig`, `WebhookDeliveryLog`,
+`Strategy`, `StrategyState`,
 `WebhookDeliveryRecord`, `WorkflowStep`. A test needing one has no option but a raw
 `session.add()`, which is most of the 547 in `tests/integration/`. **Adding the missing
 factory is the fix; the `session.add()` is the symptom.**

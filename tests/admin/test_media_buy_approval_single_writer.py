@@ -144,7 +144,7 @@ class TestSellerIsToldTheOrderWaitsInTheAdServer:
 
         with (
             patch(ADAPTER_BOUNDARY, return_value=AdapterCreateResult(media_buy_id="555", packages=[])),
-            patch("src.core.helpers.adapter_helpers.get_adapter", return_value=adapter),
+            patch("src.core.tools.media_buy_create.get_adapter", return_value=adapter),
         ):
             response = client.post(
                 f"/tenant/{seeded.tenant_id}/media-buy/{seeded.media_buy_id}/approve",
@@ -185,7 +185,7 @@ class TestCreativeGateIsTenantScoped:
             creative_id=shared_creative_id,
             status="approved",
         )
-        CreativeAssignmentFactory(creative=mine, media_buy=seeded.media_buy, package_id="pkg_gate_1")
+        CreativeAssignmentFactory(creative=mine, media_buy=seeded.media_buy)
 
         # Another tenant's creative, same buyer-supplied id, NOT approved.
         foreign_tenant = TenantFactory(tenant_id=f"t_other_{uuid.uuid4().hex[:8]}")
