@@ -131,6 +131,39 @@ def _stable_fraction(*parts: str) -> float:
     return int.from_bytes(digest[:8], "big") / 2**64
 
 
+def _uneven_day_weight(day: int) -> float:
+    """The relative delivery of flight day *day* (0-based) under the "uneven" profile: 0.5 to 1.5."""
+    return 0.5 + _stable_fraction("uneven", str(day))
+
+
+def _profile_progress(profile: str, elapsed_days: float, total_days: float) -> float:
+    """The share of a flight delivered *elapsed_days* into it under a test delivery profile.
+
+    Every profile is 0 at the start, 1 at the end, never falls in between and gives the same
+    answer for the same question, which is what lets ``simulate_package_delivery`` report a
+    window as the difference of two cumulative figures without a negative or an overspend.
+
+    * ``slow``: behind even pacing all flight long (the square of the elapsed share).
+    * ``fast``: ahead of even pacing all flight long (the mirror image of ``slow``).
+    * ``uneven``: each day delivers between half and one and a half times an even day, by a
+      fixed weight per day number.
+    * anything else, ``normal`` included: even pacing.
+    """
+    share = elapsed_days / total_days
+    if profile == "slow":
+        return share**2
+    if profile == "fast":
+        return 1 - (1 - share) ** 2
+    if profile == "uneven":
+
+        def delivered(days: float) -> float:
+            whole = int(days)
+            return sum(_uneven_day_weight(day) for day in range(whole)) + (days - whole) * _uneven_day_weight(whole)
+
+        return delivered(elapsed_days) / delivered(total_days)
+    return share
+
+
 def _simulation_price(pricing_info: Mapping[str, Any] | None) -> tuple[str, float | None]:
     """The package's pricing model and unit price, or no price when its terms state none.
 
@@ -1380,10 +1413,12 @@ class MockAdServer(AdServerAdapter):
         by_package: list[AdapterPackageDelivery] = []
         if booked is not None:
             flight = (booked.flight_start, booked.flight_end)
-            since = date_range.start
             # The simulated ad server reports whole hours, as GAM's reports do, so two reads in
-            # the same hour of an open window give the same figures.
-            until = min(date_range.end, today.replace(minute=0, second=0, microsecond=0))
+            # the same hour give the same figures. Both ends are taken to the hour: a rolling
+            # window ("the last 30 days") starts at the minute of the read, and a start left
+            # at that minute moves the figures with every read.
+            since = date_range.start.replace(minute=0, second=0, microsecond=0)
+            until = min(date_range.end, today).replace(minute=0, second=0, microsecond=0)
             if booked.status in _STOPPED_STATUSES and booked.last_changed_at is not None:
                 until = min(until, booked.last_changed_at)
             elif booked.status not in _DELIVERING_STATUSES and booked.status not in _STOPPED_STATUSES:
@@ -1418,10 +1453,10 @@ class MockAdServer(AdServerAdapter):
         if test_scenario is None:
             return None
         start, end = flight
-        duration_days = max(int((end - start).total_seconds() / 86400), 1)
         profile, percentage = test_scenario.delivery_profile, test_scenario.delivery_percentage
         if not profile and percentage is None:
             return None
+        total_days = (end - start).total_seconds() / 86400
 
         def progress(at: datetime) -> float:
             if at <= start:
@@ -1429,9 +1464,10 @@ class MockAdServer(AdServerAdapter):
             if at >= end:
                 return 1.0
             if profile:
-                current_day = int((at - start).total_seconds() / 86400) + 1
-                return self._calculate_delivery_progress(profile, current_day, duration_days)
-            return (percentage or 0.0) / 100.0
+                return _profile_progress(profile, (at - start).total_seconds() / 86400, total_days)
+            # A share of the budget delivered for the whole flight. Above 100 it is held at
+            # the budget: the simulated ad server never bills more than was booked.
+            return min(max((percentage or 0.0) / 100.0, 0.0), 1.0)
 
         return progress
 
@@ -1723,48 +1759,6 @@ class MockAdServer(AdServerAdapter):
         if errors:
             return False, "; ".join(errors)
         return True, None
-
-    def _calculate_delivery_progress(self, profile: str, current_day: int, total_days: int) -> float:
-        """Calculate delivery progress based on profile.
-
-        Args:
-            profile: Delivery profile ("slow", "fast", "uneven", or "normal")
-            current_day: Current day of campaign (1-indexed)
-            total_days: Total campaign duration in days
-
-        Returns:
-            Progress ratio (0.0 to 1.0)
-        """
-        if profile == "slow":
-            # Slow ramp: 10% day 1, 30% day 3, linear to 100% at end
-            if current_day <= 1:
-                return 0.1
-            elif current_day <= 3:
-                return 0.3
-            else:
-                # Linear from 30% to 100% over remaining days
-                days_after_3 = current_day - 3
-                remaining_days = total_days - 3
-                if remaining_days <= 0:
-                    return 1.0
-                return 0.3 + (days_after_3 / remaining_days) * 0.7
-
-        elif profile == "fast":
-            # Fast delivery: 50% day 1, 100% day 2
-            if current_day <= 1:
-                return 0.5
-            else:
-                return 1.0
-
-        elif profile == "uneven":
-            # Uneven with random spikes
-            base_progress = current_day / total_days
-            spike = random.uniform(-0.1, 0.2)  # Random variance
-            return min(1.0, max(0.0, base_progress + spike))
-
-        else:  # "normal" or unknown
-            # Linear pacing
-            return min(1.0, current_day / total_days)
 
     def _start_delivery_simulation(
         self,
