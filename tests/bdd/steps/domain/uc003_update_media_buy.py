@@ -3507,9 +3507,14 @@ def _name_account_in_update(ctx: dict, account: Any, reference_form: str) -> Non
 @given(parsers.parse("the media buy is booked on a {account_kind} account of the buyer"))
 def given_buy_booked_on_account(ctx: dict, account_kind: str) -> None:
     """The Background's buy belongs to a new account of *account_kind* that the buyer can reach."""
+    from tests.bdd.steps.domain.uc002_invariants import _stored_buy
+
     account = _seed_buyer_account(ctx, account_kind, "booked")
     _book_existing_buy_on(ctx, account.account_id)
     ctx["buy_account"] = account
+    # The stored revision before the request: every write to the buy moves it, so the
+    # pause-state Then can tell "nothing was written" from "is_paused happens to be False".
+    ctx["booked_revision"] = _stored_buy(ctx, _existing_media_buy(ctx).media_buy_id).revision
 
 
 @given(parsers.parse("the request names another {account_kind} account of the buyer by {reference_form}"))
@@ -3525,22 +3530,32 @@ def given_request_names_buy_account(ctx: dict, reference_form: str) -> None:
     _name_account_in_update(ctx, ctx["buy_account"], reference_form)
 
 
-@then(parsers.parse('the seller records media buy "{label}" as not paused'))
-def then_buy_recorded_not_paused(ctx: dict, label: str) -> None:
-    """The seller's record of the buy: the refused pause was not written."""
+#: The pause states the account-scope outlines grade -> the stored ``is_paused`` expected.
+_PAUSE_STATES: dict[str, bool] = {"paused": True, "not paused": False}
+
+
+@then(parsers.re(r'the seller records media buy "(?P<label>[^"]+)" as (?P<pause_state>paused|not paused)$'))
+def then_buy_recorded_pause_state(ctx: dict, label: str, pause_state: str) -> None:
+    """The seller's record of the buy, against the revision it had when it was booked.
+
+    An accepted pause is written, so the revision moved; a refused update wrote nothing, so
+    the revision did not. ``is_paused`` alone cannot show the refusal: the Background's buy
+    is already not paused.
+    """
     from tests.bdd.steps.domain.uc002_invariants import _stored_buy
 
+    expected_paused = _PAUSE_STATES[pause_state]
+    booked_revision = ctx["booked_revision"]
     stored = _stored_buy(ctx, _resolve_media_buy_id(ctx, label))
-    assert stored.is_paused is False, f"a refused update left the stored buy with is_paused={stored.is_paused!r}"
-
-
-@then(parsers.parse('the seller records media buy "{label}" as paused'))
-def then_buy_recorded_paused(ctx: dict, label: str) -> None:
-    """The seller's record of the buy: the accepted pause was written."""
-    from tests.bdd.steps.domain.uc002_invariants import _stored_buy
-
-    stored = _stored_buy(ctx, _resolve_media_buy_id(ctx, label))
-    assert stored.is_paused is True, f"an accepted pause left the stored buy with is_paused={stored.is_paused!r}"
+    assert stored.is_paused is expected_paused, f"the stored buy has is_paused={stored.is_paused!r}, not {pause_state}"
+    if expected_paused:
+        assert stored.revision > booked_revision, (
+            f"an accepted pause left the stored revision at {stored.revision!r} (booked at {booked_revision!r})"
+        )
+    else:
+        assert stored.revision == booked_revision, (
+            f"a refused update moved the stored revision from {booked_revision!r} to {stored.revision!r}"
+        )
 
 
 @given("the request's account reference resolves to a sandbox account")

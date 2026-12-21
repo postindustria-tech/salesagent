@@ -17,11 +17,7 @@ from scripts.setup.seed_products import whole_publisher_selections
 from src.adapters.gam_reporting_service import ReportingData
 from src.core.database.database_session import get_db_session
 from src.core.database.models import (
-    Account as ModelAccount,
-)
-from src.core.database.models import (
     AdapterConfig,
-    AgentAccountAccess,
     MediaBuy,
     MediaPackage,
     PersistedMediaBuyStatus,
@@ -38,10 +34,11 @@ from src.core.tools.media_buy_update import _update_media_buy_impl
 from src.core.webhooks.delivery import WebhookDeliveryOutcome
 from src.services.delivery_webhook_scheduler import DeliveryWebhookScheduler
 from tests.factories import PricingOptionFactory
+from tests.factories.account import seed_default_account
 from tests.factories.media_buy import package_config_for
 from tests.factories.principal import PrincipalFactory, plaintext_token_for
 from tests.factories.webhook import ReportingWebhookRequestFactory
-from tests.utils.database_helpers import vhost_for
+from tests.utils.database_helpers import bind_factories_to_session, vhost_for
 
 #: The account the test buys are booked on and the updates name.
 _ACCOUNT_ID = "acct_test"
@@ -82,9 +79,8 @@ def _create_test_tenant_and_principal(ad_server: str | None = None) -> tuple[str
         session.flush()
         # The account the buyer's updates name and the buy is booked on, which the buyer can
         # reach: an update of a buy of another account is answered MEDIA_BUY_NOT_FOUND.
-        session.add(ModelAccount(tenant_id=tenant_id, account_id=_ACCOUNT_ID, name="Test Account", status="active"))
-        session.flush()
-        session.add(AgentAccountAccess(tenant_id=tenant_id, principal_id=principal_id, account_id=_ACCOUNT_ID))
+        with bind_factories_to_session(session):
+            seed_default_account(tenant_id, principal_id, account_id=_ACCOUNT_ID)
         session.commit()
 
     return tenant_id, principal_id
