@@ -77,7 +77,7 @@ from src.core.errors.details import (
     ValidationDetails,
 )
 from src.core.helpers.adapter_helpers import get_adapter
-from src.core.resolved_identity import AccountIdentity, ResolvedIdentity, identity_of
+from src.core.resolved_identity import AccountIdentity, identity_of
 from src.core.schemas import (
     AdCPPackageUpdate,
     AffectedPackage,
@@ -785,21 +785,22 @@ def _validated_package_budget(uow: "MediaBuyUoW", req: UpdateMediaBuyRequest, pk
 
 def _verify_principal(
     media_buy_id: str,
-    identity: "ResolvedIdentity",
+    identity: AccountIdentity,
     repo: MediaBuyRepository,
 ) -> None:
     """Verify that the principal from identity owns the media buy, on the account the request names.
 
-    OWNERSHIP ONLY. It does not check whether there IS a principal, and must not: the
-    parameter is a ``ResolvedIdentity``, whose ``principal`` is a required field, so the
-    resolver has already refused a missing or rejected credential before this can be
-    called. ``identity.principal.principal_id`` is read directly for that reason.
+    OWNERSHIP ONLY. It does not check whether there IS a principal or an account, and must
+    not: the parameter is an ``AccountIdentity``, whose ``principal`` and ``account`` are
+    required fields, so the resolver has already refused a missing credential or account
+    before this can be called. Both are read directly for that reason, so a caller with no
+    account cannot reach this and skip the account check.
 
     Uses the provided repository for database access (no own session).
 
     Args:
         media_buy_id: Media buy ID to verify
-        identity: ResolvedIdentity with principal info
+        identity: The caller, with the account the request names
         repo: Tenant-scoped MediaBuyRepository for DB lookups
 
     Raises:
@@ -833,7 +834,16 @@ def _verify_principal(
     # account would be changed here while the ad server that holds it is never told, or an
     # ad server would be sent ids it never booked. The resolver turns both reference forms
     # (account_id, and brand + operator + sandbox) into one account on the identity.
-    if identity.account is not None and media_buy.account_id != identity.account.account_id:
+    if media_buy.account_id != identity.account.account_id:
+        # Logged, not audited as a security violation: the caller owns the buy (checked
+        # above), so this is a buyer naming another account than the buy's, not one party
+        # reaching for another's buy. The line is what tells an operator it from a miss.
+        logger.info(
+            "update_media_buy refused: media buy %s is on account %s, the request names account %s",
+            media_buy_id,
+            media_buy.account_id,
+            identity.account.account_id,
+        )
         raise AdCPMediaBuyNotFoundError(details=EntityRefDetails(media_buy_id=media_buy_id))
 
 

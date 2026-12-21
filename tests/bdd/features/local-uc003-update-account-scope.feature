@@ -65,10 +65,13 @@ Feature: UC-003 update_media_buy — the request's account scopes the buy (local
     When the Buyer Agent sends the update_media_buy request
     Then the response status should be "completed"
     And the seller records media buy "mb_existing" as paused
+    And the sandbox response-field outcome should be <outcome>
+    # The outcome column shows which account the request resolved to: the sandbox account's
+    # answer carries sandbox: true (sandbox.mdx), the live account's does not.
 
     Examples:
-      | case                  | buy_account | reference_form |
-      | live buy, id          | production  | account_id     |
-      | live buy, key         | production  | natural key    |
-      | sandbox buy, id       | sandbox     | account_id     |
-      | sandbox buy, key      | sandbox     | natural key    |
+      | case                  | buy_account | reference_form | outcome                       |
+      | live buy, id          | production  | account_id     | sandbox flag not true         |
+      | live buy, key         | production  | natural key    | sandbox flag not true         |
+      | sandbox buy, id       | sandbox     | account_id     | sandbox flag present and true |
+      | sandbox buy, key      | sandbox     | natural key    | sandbox flag present and true |
