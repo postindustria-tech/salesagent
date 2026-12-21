@@ -1,9 +1,14 @@
+import hashlib
 import logging
 import random
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from src.adapters.test_scenario_parser import ScenarioSpec
 
 # the pinned SDK: BrandManifest removed from CreateMediaBuyRequest; now uses BrandReference (brand field)
 from pydantic import Field
@@ -16,8 +21,11 @@ from src.adapters.base import (
     AdServerAdapter,
     BaseConnectionConfig,
     BaseProductConfig,
+    BookedBuy,
+    BookedPackage,
     TargetingCapabilities,
 )
+from src.adapters.constants import REQUIRED_UPDATE_ACTIONS
 from src.adapters.utils.pricing import resolve_package_rate
 from src.core.errors.codes import ErrorCode
 from src.core.errors.details import (
@@ -26,21 +34,22 @@ from src.core.errors.details import (
     EntityRefDetails,
     ErrorProblem,
     RejectionReasonDetails,
-    ValidationDetails,
 )
 from src.core.exceptions import (
     AdCPAdapterError,
     AdCPCapabilityNotSupportedError,
+    AdCPConfigurationError,
     AdCPCreativeRejectedError,
     AdCPMediaBuyNotFoundError,
     AdCPMediaBuyRejectedError,
-    AdCPPackageNotFoundError,
     AdCPServiceUnavailableError,
     AdCPValidationError,
 )
 from src.core.helpers.brand_key import brand_key_parts
+from src.core.helpers.pricing_helpers import impressions_for_budget, unit_price
 from src.core.schemas import (
     AdapterGetMediaBuyDeliveryResponse,
+    AdapterPackageDelivery,
     AffectedPackage,
     AssetStatus,
     CheckMediaBuyStatusResponse,
@@ -50,11 +59,15 @@ from src.core.schemas import (
     Snapshot,
 )
 from src.core.security.webhook_egress import deliver_webhook
+from src.core.stored_package import StoredPackage, stored_package
+from src.core.traffic_carrier import AdapterCreativeAsset, CreativesByPackage
 from src.core.validation_helpers import package_field_path
 from src.services.ai.config import SellerAIConfig
 
 
-def simulate_breakdowns(impressions: float, spend: float) -> tuple[list[dict], list[dict], list[dict]]:
+def simulate_breakdowns(
+    impressions: float, spend: float, clicks: float | None = None
+) -> tuple[list[dict], list[dict], list[dict]]:
     """Return deterministic geo + device_type + placement splits for mock delivery data.
 
     Weights are distinct and descending so sort/truncation behaviour is
@@ -68,6 +81,7 @@ def simulate_breakdowns(impressions: float, spend: float) -> tuple[list[dict], l
     reporting only what an ad server actually said. ``clicks`` is populated for the same
     reason it was before -- so ``sort_by=clicks`` is a substantive ordering rather than a
     vacuous all-null sort -- but now only for a tenant that chose the mock adapter.
+    Given the package's *clicks*, the placement rows split those, so they sum to the package.
 
     Returns:
         (geo, device_type, placement) — raw dicts ready for AdapterPackageDelivery.
@@ -93,11 +107,106 @@ def simulate_breakdowns(impressions: float, spend: float) -> tuple[list[dict], l
             "placement_id": placement_id,
             "impressions": impressions * weight,
             "spend": spend * weight,
-            "clicks": round(impressions * weight * 0.01, 4),
+            "clicks": clicks * weight if clicks is not None else round(impressions * weight * 0.01, 4),
         }
         for weight, placement_id in ((0.5, "plc_a"), (0.3, "plc_b"), (0.2, "plc_c"))
     ]
     return geo, device_type, placement
+
+
+#: The CPM a simulated package delivers impressions at when its price is not per impression
+#: or per click (flat rate, CPCV, CPV, CPP) or it stores no usable terms. Its spend still
+#: follows its budget over the flight; only the impression count needs a price to come from.
+NOMINAL_SIMULATION_CPM = 10.0
+
+#: Canonical statuses (``resolve_canonical_status``) of a buy that delivers up to now.
+_DELIVERING_STATUSES = frozenset({"active", "completed"})
+#: Canonical statuses of a buy that delivered until it was stopped. The store keeps no stop
+#: instant, so delivery is held at the row's last change (``BookedBuy.last_changed_at``).
+_STOPPED_STATUSES = frozenset({"paused", "canceled"})
+
+
+def _stable_fraction(*parts: str) -> float:
+    """A number in [0, 1) fixed by *parts*: the same buy and package always get the same one."""
+    digest = hashlib.sha256(":".join(parts).encode()).digest()
+    return int.from_bytes(digest[:8], "big") / 2**64
+
+
+def _simulation_price(pricing_info: Mapping[str, Any] | None) -> tuple[str, float | None]:
+    """The package's pricing model and unit price, or no price when its terms state none.
+
+    ``unit_price`` refuses incomplete terms. The delivery report refuses the same package
+    itself (``_package_pricing``), so the simulation only needs not to fail first.
+    """
+    if not pricing_info:
+        return "", None
+    model = str(pricing_info.get("pricing_model") or "").lower()
+    try:
+        return model, unit_price(pricing_info)
+    except (KeyError, AdCPConfigurationError, AdCPValidationError):
+        return model, None
+
+
+def simulate_package_delivery(
+    media_buy_id: str,
+    package: BookedPackage,
+    *,
+    flight: tuple[datetime, datetime],
+    since: datetime,
+    until: datetime,
+    progress: Callable[[datetime], float] | None = None,
+) -> AdapterPackageDelivery:
+    """What a stored package delivered in ``[since, until)``, simulated as an ad server would report it.
+
+    A pure function of the package, its flight and the window. Cumulative delivery at an
+    instant is the package budget times a delivery ratio times the flight's progress at that
+    instant (linear over the flight unless *progress* is given), so it is zero before the
+    flight, never falls, and ends at the ratio of the budget, which is below 1. The window
+    reports the cumulative figure at *until* minus the one at *since*, so a past window
+    reports what that window delivered and adjacent windows add up.
+
+    Spend follows the package price: CPM (and vCPM, simulated as if every impression were
+    viewable) buys ``spend / rate * 1000`` impressions; CPC buys ``spend / rate`` clicks.
+    Any other model spends its budget over time and delivers impressions at
+    ``NOMINAL_SIMULATION_CPM``. Clicks are a share of impressions between 0.08% and 0.25%.
+    The delivery ratio (0.95 to 0.99) and the click share are fixed per buy and package by
+    a hash of their ids, so buys differ a little and one buy always reads the same.
+    """
+    start, end = flight
+
+    def linear(at: datetime) -> float:
+        if at >= end:
+            return 1.0
+        if at <= start:
+            return 0.0
+        return (at - start) / (end - start)
+
+    flight_progress = progress or linear
+    budget = package.budget or 0.0
+    delivery_ratio = 0.95 + 0.04 * _stable_fraction(media_buy_id, package.package_id, "delivery")
+    click_share = 0.0008 + 0.0017 * _stable_fraction(media_buy_id, package.package_id, "ctr")
+    model, price = _simulation_price(package.pricing_info)
+
+    def delivered_by(at: datetime) -> tuple[int, float, int]:
+        target_spend = budget * delivery_ratio * flight_progress(at)
+        if model == "cpc" and price:
+            clicks = int(target_spend / price)
+            return int(clicks / click_share), clicks * price, clicks
+        if model in ("cpm", "vcpm") and price:
+            impressions = impressions_for_budget(target_spend, price)
+            return impressions, impressions * price / 1000, int(impressions * click_share)
+        impressions = impressions_for_budget(target_spend, NOMINAL_SIMULATION_CPM)
+        return impressions, target_spend, int(impressions * click_share)
+
+    if until <= since:
+        return AdapterPackageDelivery(package_id=package.package_id, impressions=0, spend=0.0, clicks=0)
+    before, after = delivered_by(since), delivered_by(until)
+    return AdapterPackageDelivery(
+        package_id=package.package_id,
+        impressions=after[0] - before[0],
+        spend=round(after[1] - before[1], 2),
+        clicks=after[2] - before[2],
+    )
 
 
 class MockConnectionConfig(BaseConnectionConfig):
@@ -217,6 +326,8 @@ class MockAdServer(AdServerAdapter):
         start_time: datetime,
         end_time: datetime,
         package_pricing_info: dict[str, dict] | None = None,
+        *,
+        creatives_by_package: CreativesByPackage,
     ) -> list[ErrorProblem]:
         """Validate media buy request with GAM-like validation rules.
 
@@ -226,7 +337,9 @@ class MockAdServer(AdServerAdapter):
         (salesagent-rys3u.4): the same facts, in fields a machine can read, with the
         sentence coming from CODE_TABLE.
         """
-        problems = super().validate_media_buy_request(request, packages, start_time, end_time, package_pricing_info)
+        problems = super().validate_media_buy_request(
+            request, packages, start_time, end_time, package_pricing_info, creatives_by_package=creatives_by_package
+        )
 
         # Date validation (like GAM)
         if start_time >= end_time:
@@ -333,33 +446,19 @@ class MockAdServer(AdServerAdapter):
             if self.hitl_mode == "mixed":
                 self.log(f"   Operation overrides: {self.operation_modes}")
 
-    def _read_test_behavior(self) -> dict:
-        """Read test_behavior from AdapterConfig for this tenant.
+    @property
+    def _test_behavior(self) -> dict[str, Any]:
+        """The tenant's injected ``test_behavior``, as the adapter factory read it off ``adapter_config``.
 
-        BDD Given steps write test_behavior via AdapterConfigFactory so the
-        Docker-hosted mock adapter can pick up error/failure injection that
-        was previously only possible via in-process mock patching.
-
-        Returns the test_behavior dict, or {} if not configured.
+        BDD Given steps write it via ``AdapterConfigFactory`` so the Docker-hosted mock adapter
+        raises the faults the in-process mock raises through ``side_effect``. It arrives in
+        ``self.config`` (``_simulating_adapter_config``) rather than through a read of the
+        adapter's own: the adapter runs inside the caller's open unit of work, and the first
+        ``get_db_session()`` opened there closes that unit's session (#1644, #2647).
         """
-        if not self.tenant_id:
-            return {}
-        try:
-            from src.core.database.database_session import get_db_session
-            from src.core.database.repositories.adapter_config import AdapterConfigRepository
+        return self.config.get("test_behavior") or {}
 
-            with get_db_session() as session:
-                repo = AdapterConfigRepository(session, self.tenant_id)
-                row = repo.find_by_tenant()
-                if row and isinstance(row.config_json, dict):
-                    result = row.config_json.get("test_behavior", {})
-                    if isinstance(result, dict):
-                        return result
-        except Exception:
-            logger.debug("Failed to load test behavior from DB", exc_info=True)
-        return {}
-
-    def _raise_injected_failure(self, flag: str) -> None:
+    def _raise_injected_failure(self, flag: str, *, update_action: str | None = None) -> None:
         """Raise the DB-injected adapter failure when ``flag`` is set.
 
         BDD Given steps persist failure injection (fail_on_create /
@@ -367,6 +466,13 @@ class MockAdServer(AdServerAdapter):
         AdapterConfig test_behavior so the Docker-hosted adapter reproduces
         the same fault the in-process mock raises via side_effect. No-op when
         the flag is absent.
+
+        ``fail_on_update_action`` names ONE ``update_media_buy`` action to fail, so a
+        request can reach the ad server once and be refused on a later call: the
+        update tool calls the adapter once per package change and once for the
+        campaign pause. *update_action* is the action of the call being made. A value
+        that names no update action is refused rather than never matching, because a
+        knob that silently never fires turns a refusal scenario green for nothing.
 
         The buyer suggestion reaches error.json's top-level position on its own,
         because the raised code resolves it from CODE_TABLE. This used to pass a
@@ -379,15 +485,21 @@ class MockAdServer(AdServerAdapter):
         pin classifies terminal". ``error_details``/``error_message`` from test
         behavior are server-side diagnostics and ride ``internal_detail``.
         """
-        test_behavior = self._read_test_behavior()
-        if not test_behavior.get(flag):
-            return
         from src.core.exceptions import (
             AdCPAdapterError,
             AdCPConfigurationError,
             AdCPRateLimitError,
-            AdCPValidationError,
         )
+
+        test_behavior = self._test_behavior
+        fires = bool(test_behavior.get(flag))
+        targeted = test_behavior.get("fail_on_update_action")
+        if update_action is not None and targeted is not None:
+            if targeted not in REQUIRED_UPDATE_ACTIONS:
+                raise AdCPConfigurationError()
+            fires = fires or targeted == update_action
+        if not fires:
+            return
 
         # A throttled ad server is its own fault, not a recovery class: RATE_LIMITED shares
         # ``transient`` with SERVICE_UNAVAILABLE, so the recovery knob below cannot select it.
@@ -444,7 +556,7 @@ class MockAdServer(AdServerAdapter):
         ``_create_media_buy_immediate`` — so it cannot serve a scenario that dispatches an
         immediate create.
         """
-        test_behavior = self._read_test_behavior()
+        test_behavior = self._test_behavior
         if not test_behavior.get("reject_on_create"):
             return
         from src.core.exceptions import AdCPMediaBuyRejectedError
@@ -641,6 +753,8 @@ class MockAdServer(AdServerAdapter):
         start_time: datetime,
         end_time: datetime,
         package_pricing_info: dict[str, dict] | None = None,
+        *,
+        creatives_by_package: CreativesByPackage | None = None,
     ) -> AdapterCreateResult:
         """Simulates the creation of a media buy using GAM-like templates.
 
@@ -770,13 +884,6 @@ class MockAdServer(AdServerAdapter):
                             capability="keywords_any_of", rejected_value=targeting.keywords_any_of
                         )
                     )
-
-        # GAM-like validation (based on real GAM behavior)
-        validation_errors = self.validate_media_buy_request(
-            request, packages, start_time, end_time, package_pricing_info
-        )
-        if validation_errors:
-            raise AdCPValidationError(details=ValidationDetails(reasons=validation_errors))
 
         # If no AI scenario or scenario accepts, proceed with normal flow
         # HITL Mode Processing
@@ -972,7 +1079,7 @@ class MockAdServer(AdServerAdapter):
         return self._build_create_success(media_buy_id, packages)
 
     def add_creative_assets(
-        self, media_buy_id: str, assets: list[dict[str, Any]], today: datetime
+        self, media_buy_id: str, assets: list[AdapterCreativeAsset], today: datetime
     ) -> list[AssetStatus]:
         """Simulates adding creatives with HITL support."""
 
@@ -991,7 +1098,7 @@ class MockAdServer(AdServerAdapter):
         return self._add_creative_assets_immediate(media_buy_id, assets, today)
 
     def _add_creative_assets_async(
-        self, media_buy_id: str, assets: list[dict[str, Any]], today: datetime
+        self, media_buy_id: str, assets: list[AdapterCreativeAsset], today: datetime
     ) -> list[AssetStatus]:
         """Add creative assets in async HITL mode."""
         self.log("🤖 Processing add_creative_assets in ASYNC mode")
@@ -1042,7 +1149,7 @@ class MockAdServer(AdServerAdapter):
         return results
 
     def _add_creative_assets_sync_with_delay(
-        self, media_buy_id: str, assets: list[dict[str, Any]], today: datetime
+        self, media_buy_id: str, assets: list[AdapterCreativeAsset], today: datetime
     ) -> list[AssetStatus]:
         """Add creative assets in sync HITL mode with configurable delay."""
         self.log(f"🤖 Processing add_creative_assets in SYNC mode ({self.sync_delay_ms}ms delay)")
@@ -1093,7 +1200,7 @@ class MockAdServer(AdServerAdapter):
         return self._add_creative_assets_immediate(media_buy_id, approved_assets, today)
 
     def _add_creative_assets_immediate(
-        self, media_buy_id: str, assets: list[dict[str, Any]], today: datetime
+        self, media_buy_id: str, assets: list[AdapterCreativeAsset], today: datetime
     ) -> list[AssetStatus]:
         """Add creative assets immediately (original behavior)."""
         from src.adapters.test_scenario_parser import has_test_keywords, parse_test_scenario
@@ -1231,9 +1338,22 @@ class MockAdServer(AdServerAdapter):
             return AdapterGetMediaBuyDeliveryResponse.model_validate(row.response_payload)
 
     def get_media_buy_delivery(
-        self, media_buy_id: str, date_range: ReportingPeriod, today: datetime
+        self, media_buy_id: str, date_range: ReportingPeriod, today: datetime, *, booked: BookedBuy | None = None
     ) -> AdapterGetMediaBuyDeliveryResponse:
-        """Simulates getting delivery data for a media buy with testing hooks support."""
+        """Simulated delivery of the stored buy *booked* over *date_range*, read at *today*.
+
+        The figures are a function of the buy as the seller stored it -- flight, package
+        budgets and prices, status -- and of the time asked about (``simulate_package_delivery``),
+        so they survive a restart and agree between processes. The in-memory ``_media_buys``
+        record a create in THIS process left is read only for its test scenario (outage,
+        ``delivery_profile``, ``delivery_percentage``), which is stored nowhere else.
+
+        The window reported is ``[date_range.start, min(date_range.end, today))``, with
+        *today* taken to the whole hour, and cut short where the buy stopped serving: a buy
+        not yet serving (pending, rejected, failed) has delivered nothing, and a paused or
+        canceled one is held at its last change. Without *booked* there is no buy to
+        simulate and nothing is reported.
+        """
         self.log(
             f"[bold]MockAdServer.get_media_buy_delivery[/bold] for principal '{self.principal.name}' and media buy '{media_buy_id}'",
         )
@@ -1247,138 +1367,72 @@ class MockAdServer(AdServerAdapter):
         if seeded is not None:
             return seeded
 
-        self.log(f"Retrieving delivery data for campaign {media_buy_id}")
+        from src.adapters.test_scenario_parser import ScenarioSpec
 
-        # Get the media buy details
-        if media_buy_id in self._media_buys:
-            buy = self._media_buys[media_buy_id]
-            total_budget = buy["total_budget"]
-            start_time = buy["start_time"]
-            end_time = buy["end_time"]
+        record = self._media_buys.get(media_buy_id) or {}
+        test_scenario = ScenarioSpec(**record["test_scenario"]) if record.get("test_scenario") else None
+        if test_scenario and test_scenario.simulate_outage:
+            self.log("🚨 Test Scenario: Simulating platform outage")
+            # Mock-harness state, not something a buyer can act on: no field on the envelope.
+            raise AdCPServiceUnavailableError()
 
-            # Load test scenario if present (stored as dict from creation)
-            from src.adapters.test_scenario_parser import ScenarioSpec
+        by_package: list[AdapterPackageDelivery] = []
+        if booked is not None:
+            flight = (booked.flight_start, booked.flight_end)
+            since = date_range.start
+            # The simulated ad server reports whole hours, as GAM's reports do, so two reads in
+            # the same hour of an open window give the same figures.
+            until = min(date_range.end, today.replace(minute=0, second=0, microsecond=0))
+            if booked.status in _STOPPED_STATUSES and booked.last_changed_at is not None:
+                until = min(until, booked.last_changed_at)
+            elif booked.status not in _DELIVERING_STATUSES and booked.status not in _STOPPED_STATUSES:
+                until = since
+            progress = self._scenario_progress(test_scenario, flight)
+            for package in booked.packages:
+                delivered = simulate_package_delivery(
+                    media_buy_id, package, flight=flight, since=since, until=until, progress=progress
+                )
+                delivered.by_geo, delivered.by_device_type, delivered.by_placement = simulate_breakdowns(
+                    float(delivered.impressions), delivered.spend, float(delivered.clicks or 0)
+                )
+                by_package.append(delivered)
 
-            test_scenario_data = buy.get("test_scenario")
-            test_scenario = None
-            if test_scenario_data:
-                # Reconstruct ScenarioSpec from stored dict
-                test_scenario = ScenarioSpec(**test_scenario_data)
-
-            # Ensure consistent timezone handling for arithmetic operations
-            # Convert today to match timezone of stored dates or vice versa
-            if start_time.tzinfo and not today.tzinfo:
-                today = today.replace(tzinfo=UTC)
-            elif not start_time.tzinfo and today.tzinfo:
-                start_time = start_time.replace(tzinfo=UTC)
-                end_time = end_time.replace(tzinfo=UTC)
-
-            # Calculate campaign progress
-            campaign_duration = (end_time - start_time).total_seconds() / 86400  # days
-            elapsed_duration = (today - start_time).total_seconds() / 86400  # days
-            current_day = int(elapsed_duration) + 1  # Day 1, 2, 3, etc.
-
-            # Check for test scenario outage simulation
-            if test_scenario and test_scenario.simulate_outage:
-                self.log(f"🚨 Test Scenario: Simulating platform outage on day {current_day}")
-                # The simulated day is in the log line above. It is mock-harness state,
-                # not something a buyer can act on, and nothing reads it off the
-                # envelope -- so it does not earn a field on the shared adapter shape.
-                raise AdCPServiceUnavailableError()
-
-            if elapsed_duration <= 0:
-                # Campaign hasn't started
-                impressions = 0
-                spend = 0.0
-            elif elapsed_duration >= campaign_duration:
-                # Campaign completed - deliver full budget with some variance
-                spend = total_budget * random.uniform(0.95, 1.05)
-                impressions = int(spend / 0.01)  # $10 CPM
-            else:
-                # Campaign in progress - calculate based on pacing
-                progress_ratio = elapsed_duration / campaign_duration
-                daily_budget = total_budget / campaign_duration
-
-                # Apply AI test scenario delivery profile if present
-                if test_scenario and test_scenario.delivery_profile:
-                    delivery_progress = self._calculate_delivery_progress(
-                        test_scenario.delivery_profile, current_day, int(campaign_duration)
-                    )
-                    self.log(
-                        f"📋 Test scenario delivery profile '{test_scenario.delivery_profile}': "
-                        f"{delivery_progress * 100:.1f}% complete on day {current_day}"
-                    )
-                    spend = total_budget * delivery_progress
-                    impressions = int(spend / 0.01)  # $10 CPM
-                    # Skip normal pacing logic
-                elif test_scenario and test_scenario.delivery_percentage is not None:
-                    # Override with specific percentage
-                    delivery_progress = test_scenario.delivery_percentage / 100.0
-                    self.log(f"📋 Test scenario delivery override: {test_scenario.delivery_percentage}% complete")
-                    spend = total_budget * delivery_progress
-                    impressions = int(spend / 0.01)  # $10 CPM
-                else:
-                    # Normal pacing: daily variance, capped at the total budget
-                    daily_variance = random.uniform(0.8, 1.2)
-                    spend = min(daily_budget * elapsed_duration * daily_variance, total_budget)
-                    impressions = int(spend / 0.01)  # $10 CPM
-        else:
-            # Fallback for missing media buy
-            impressions = random.randint(8000, 12000)
-            spend = impressions * 0.01  # $10 CPM
-
-        self.log(f"✓ Retrieved delivery data: {impressions:,} impressions, ${spend:,.2f} spend")
-
-        # Build per-package breakdown if packages are available
-        from src.core.schemas import AdapterPackageDelivery
-
-        by_package = []
-        if media_buy_id in self._media_buys:
-            buy = self._media_buys[media_buy_id]
-            packages = buy.get("packages", [])
-
-            if packages:
-                # Calculate per-package metrics by dividing total spend/impressions proportionally
-                # Use package budget as weight for distribution
-                total_package_budget = sum(float(pkg.budget or 0) for pkg in packages)
-
-                for pkg in packages:
-                    package_id = pkg.package_id or "unknown"
-                    package_budget = float(pkg.budget or 0)
-
-                    if total_package_budget > 0:
-                        # Distribute spend/impressions proportionally based on package budget
-                        package_spend = spend * (package_budget / total_package_budget)
-                        package_impressions = int(impressions * (package_budget / total_package_budget))
-                    else:
-                        # Equal distribution if no budget info
-                        package_spend = spend / len(packages) if packages else spend
-                        package_impressions = int(impressions / len(packages) if packages else impressions)
-
-                    simulated_geo, simulated_device_type, simulated_placement = simulate_breakdowns(
-                        float(package_impressions), float(package_spend)
-                    )
-
-                    by_package.append(
-                        AdapterPackageDelivery(
-                            package_id=package_id,
-                            impressions=package_impressions,
-                            spend=package_spend,
-                            by_geo=simulated_geo,
-                            by_device_type=simulated_device_type,
-                            by_placement=simulated_placement,
-                        )
-                    )
+        impressions = sum(package.impressions for package in by_package)
+        spend = round(sum(package.spend for package in by_package), 2)
+        clicks = sum(package.clicks or 0 for package in by_package)
+        self.log(f"✓ Simulated delivery: {impressions:,} impressions, ${spend:,.2f} spend, {clicks:,} clicks")
 
         return AdapterGetMediaBuyDeliveryResponse(
             media_buy_id=media_buy_id,
             reporting_period=date_range,
-            totals=DeliveryTotals(
-                impressions=impressions, spend=spend, clicks=100, ctr=0.0, completed_views=5000, completion_rate=0.0
-            ),
+            totals=DeliveryTotals(impressions=impressions, spend=spend, clicks=clicks),
             by_package=by_package,
             currency="USD",
         )
+
+    def _scenario_progress(
+        self, test_scenario: "ScenarioSpec | None", flight: tuple[datetime, datetime]
+    ) -> Callable[[datetime], float] | None:
+        """The flight progress a test scenario dictates, or None for linear pacing."""
+        if test_scenario is None:
+            return None
+        start, end = flight
+        duration_days = max(int((end - start).total_seconds() / 86400), 1)
+        profile, percentage = test_scenario.delivery_profile, test_scenario.delivery_percentage
+        if not profile and percentage is None:
+            return None
+
+        def progress(at: datetime) -> float:
+            if at <= start:
+                return 0.0
+            if at >= end:
+                return 1.0
+            if profile:
+                current_day = int((at - start).total_seconds() / 86400) + 1
+                return self._calculate_delivery_progress(profile, current_day, duration_days)
+            return (percentage or 0.0) / 100.0
+
+        return progress
 
     def get_packages_snapshot(
         self, package_refs: list[tuple[str, str, str | None]]
@@ -1440,6 +1494,8 @@ class MockAdServer(AdServerAdapter):
         package_id: str | None,
         budget: int | None,
         today: datetime,
+        *,
+        packages: Sequence[StoredPackage],
     ) -> AdapterUpdateResult:
         """Apply the update in the simulated ad server and report the package it changed.
 
@@ -1452,22 +1508,18 @@ class MockAdServer(AdServerAdapter):
         packages". This method used to return ``[]`` unconditionally — including out of
         the branch that had just rewritten a package's budget.
 
-        The mock's simulated ad server IS the stored package: ``paused`` in
-        ``package_config`` is what ``get_media_buys`` serves back (``media_buy_list.py:343``).
-        The two package-level actions report that package, and the actions that touch no
-        package report the empty array the pin permits, because for them it is true:
+        The mock's simulated ad server keeps no state of its own, and it writes nothing: the
+        update tool records the package's ``budget`` and ``paused`` inside the request's unit
+        of work once this call returns, so both roll back with a later refusal. The mock used
+        to commit ``paused`` in a session of its own, which survived the refusal of the same
+        request (#2647). It reads the package from *packages*, which the tool passes. The two
+        package-level actions report that package, and the actions that touch no package
+        report the empty array the pin permits, because for them it is true:
 
-        * ``update_package_budget`` — writes NOTHING and reports that package with the
-          budget it was called with. The update tool writes ``media_packages.budget``
-          inside the request's unit of work after this call returns, so the write rolls
-          back with a later refusal; a second write here, committed in its own session,
-          survived that rollback and could store a different value (``budget`` arrives
-          as an ``int``).
-        * ``pause_package`` / ``resume_package`` — write ``paused``, report that package.
-          Nothing recorded a package's pause state on update before this (no update path
-          under ``src/`` wrote ``package_config["paused"]``), so a pause neither stuck nor
-          could be reported; GAM, Kevel and Broadstreet all report the resulting state
-          here, and the mock was the one adapter that did not.
+        * ``update_package_budget`` — reports that package with the budget it was called
+          with and the pause state the seller recorded.
+        * ``pause_package`` / ``resume_package`` — report that package with the pause state
+          this call applies and the budget the seller recorded.
         * ``pause_media_buy`` / ``resume_media_buy`` — the tool persists the buy's own
           ``is_paused``; no package record changes, so ``[]``. The pin's own worked example
           for a campaign-level ``paused: true`` returns exactly that
@@ -1485,162 +1537,30 @@ class MockAdServer(AdServerAdapter):
             success=True,
             details={"media_buy_id": media_buy_id, "action": action, "package_id": package_id},
         )
-        import logging
-
-        from sqlalchemy.orm import attributes
-
-        from src.core.database.database_session import get_db_session
-        from src.core.database.repositories.media_buy import MediaBuyRepository
-
-        logger = logging.getLogger(__name__)
-
-        assert self.tenant_id is not None, "tenant_id required for DB operations"
-
         # Check DB-driven test_behavior (injected by BDD Given steps for E2E)
-        self._raise_injected_failure("fail_on_update")
+        self._raise_injected_failure("fail_on_update", update_action=action)
 
-        # One place decides which package this action reports and whether the mock writes
-        # its pause state, so the write and the report below cannot disagree.
-        paused_value: bool | None = None
+        reported_budget: float | None
         if action == "update_package_budget" and package_id and budget is not None:
-            changed_package_id = package_id
+            changed = stored_package(packages, media_buy_id, package_id)
+            paused, reported_budget = changed.paused, float(budget)
         elif action in ("pause_package", "resume_package") and package_id:
-            changed_package_id = package_id
-            paused_value = action == "pause_package"
+            changed = stored_package(packages, media_buy_id, package_id)
+            paused, reported_budget = action == "pause_package", changed.budget
         else:
             return AdapterUpdateResult(media_buy_id=media_buy_id, affected_packages=[])
 
-        with get_db_session() as session:
-            repo = MediaBuyRepository(session, self.tenant_id)
-            media_package = repo.get_package(media_buy_id, changed_package_id)
-            if media_package is None:
-                # A refusal, not a logged warning followed by a successful-looking result:
-                # the three real adapters all raise AdCPPackageNotFoundError for this exact
-                # condition (google_ad_manager.py:1289, kevel.py:461,
-                # broadstreet/adapter.py:620), the tool's budget path already pre-checks it
-                # with get_package_or_raise and raises the same code, and reporting success
-                # for a package that does not exist is the quiet failure CLAUDE.md bans.
-                raise AdCPPackageNotFoundError(
-                    details=EntityRefDetails(package_id=changed_package_id, media_buy_id=media_buy_id)
+        return AdapterUpdateResult(
+            media_buy_id=media_buy_id,
+            affected_packages=[
+                AffectedPackage(
+                    package_id=changed.package_id,
+                    paused=paused,
+                    budget=reported_budget,
+                    product_id=changed.product_id,
                 )
-
-            if paused_value is not None:
-                media_package.package_config["paused"] = paused_value
-                # Flag the JSON field as modified so SQLAlchemy persists it
-                attributes.flag_modified(media_package, "package_config")
-                session.commit()
-                logger.info(f"[MockAdapter] Set package {changed_package_id} paused to {paused_value}")
-
-            return AdapterUpdateResult(
-                media_buy_id=media_buy_id,
-                affected_packages=[
-                    AffectedPackage(
-                        package_id=changed_package_id,
-                        # Read off the record, never a plausible default: a budget update
-                        # reports the pause state the package really has, and a pause
-                        # reports the value this call stored.
-                        paused=bool(media_package.package_config.get("paused", False)),
-                        # A budget update reports the budget it was called with (the tool
-                        # writes the record); a pause reports the stored one.
-                        budget=float(budget)
-                        if budget is not None
-                        else (float(media_package.budget) if media_package.budget is not None else None),
-                        product_id=media_package.package_config.get("product_id"),
-                    )
-                ],
-            )
-
-    def get_config_ui_endpoint(self) -> str | None:
-        """Return the URL path for the mock adapter's configuration UI."""
-        return "/adapters/mock/config"
-
-    def register_ui_routes(self, app):
-        """Register Flask routes for the mock adapter configuration UI."""
-
-        from flask import render_template, request
-
-        @app.route("/adapters/mock/config/<tenant_id>/<product_id>", methods=["GET", "POST"])
-        def mock_product_config(tenant_id, product_id):
-            # Import here to avoid circular imports
-            from functools import wraps
-
-            from src.admin.utils import require_auth
-            from src.core.database.database_session import get_db_session
-            from src.core.database.models import Product
-
-            # Apply auth decorator manually
-            @require_auth()
-            @wraps(mock_product_config)
-            def wrapped_view():
-                from sqlalchemy import select
-
-                with get_db_session() as session:
-                    # Get product details
-                    stmt = select(Product).filter_by(tenant_id=tenant_id, product_id=product_id)
-                    product_obj = session.scalars(stmt).first()
-
-                    if not product_obj:
-                        return "Product not found", 404
-
-                    product = {"product_id": product_id, "name": product_obj.name}
-
-                    # Get current config
-                    config = product_obj.implementation_config or {}
-
-                    if request.method == "POST":
-                        # Update configuration
-                        new_config = {
-                            "daily_impressions": int(request.form.get("daily_impressions", 100000)),
-                            "fill_rate": float(request.form.get("fill_rate", 85)),
-                            "ctr": float(request.form.get("ctr", 0.5)),
-                            "viewability_rate": float(request.form.get("viewability_rate", 70)),
-                            "latency_ms": int(request.form.get("latency_ms", 50)),
-                            "error_rate": float(request.form.get("error_rate", 0.1)),
-                            "test_mode": request.form.get("test_mode", "normal"),
-                            "price_variance": float(request.form.get("price_variance", 10)),
-                            "seasonal_factor": float(request.form.get("seasonal_factor", 1.0)),
-                            "verbose_logging": "verbose_logging" in request.form,
-                            "predictable_ids": "predictable_ids" in request.form,
-                            "delivery_simulation": {
-                                "enabled": "delivery_simulation_enabled" in request.form,
-                                "time_acceleration": int(request.form.get("time_acceleration", 3600)),
-                                "update_interval_seconds": float(request.form.get("update_interval_seconds", 1.0)),
-                            },
-                        }
-
-                        # Validate the configuration
-                        validation_errors = self.validate_product_config(new_config)
-                        if validation_errors:
-                            return render_template(
-                                "adapters/mock_product_config.html",
-                                tenant_id=tenant_id,
-                                product=product,
-                                config=config,
-                                error=validation_errors[0],
-                            )
-
-                        # Save to database
-                        product_obj.implementation_config = new_config
-                        session.commit()
-
-                        return render_template(
-                            "adapters/mock_product_config.html",
-                            tenant_id=tenant_id,
-                            product=product,
-                            config=new_config,
-                            success=True,
-                        )
-
-                    # Formats are not authored here: the product form authors the canonical
-                    # format_options, and format_ids is derived from them.
-                    return render_template(
-                        "adapters/mock_product_config.html",
-                        tenant_id=tenant_id,
-                        product=product,
-                        config=config,
-                    )
-
-            return wrapped_view()
+            ],
+        )
 
     def validate_product_config(self, config: dict[str, Any]) -> tuple[bool, str | None]:
         """Validate mock adapter configuration."""

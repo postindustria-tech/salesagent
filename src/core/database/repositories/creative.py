@@ -20,12 +20,12 @@ from src.core.database.models import (
     Creative,
     CreativeAssignment,
     CreativeReview,
-    MediaBuy,
-    MediaPackage,
     Principal,
     Product,
 )
+from src.core.database.repositories.base import Repository
 from src.core.database.repositories.effects import SessionEffectsMixin
+from src.core.operator_errors import CreativeNotFound
 from src.core.schemas import (
     CreativeFormatIdentity,
     CreativeStatus,
@@ -81,7 +81,7 @@ def _assignment_count_of(creative: type[Creative]) -> SQLColumnExpression[int]:
     )
 
 
-class CreativeRepository(SessionEffectsMixin):
+class CreativeRepository(SessionEffectsMixin, Repository):
     """Tenant-scoped data access for Creative.
 
     All queries filter by tenant_id automatically. Callers cannot bypass
@@ -95,6 +95,8 @@ class CreativeRepository(SessionEffectsMixin):
         tenant_id: Tenant scope for all queries.
     """
 
+    NOT_FOUND = CreativeNotFound
+
     def __init__(self, session: Session, tenant_id: str) -> None:
         self._session = session
         self._tenant_id = tenant_id
@@ -107,15 +109,18 @@ class CreativeRepository(SessionEffectsMixin):
     # Single Creative lookups
     # ------------------------------------------------------------------
 
-    def get_by_id(self, creative_id: str, principal_id: str) -> Creative | None:
-        """Get a creative by its ID and principal within the tenant."""
-        return self._session.scalars(
-            select(Creative).where(
-                Creative.tenant_id == self._tenant_id,
-                Creative.principal_id == principal_id,
-                Creative.creative_id == creative_id,
-            )
-        ).first()
+    def get_by_id(self, creative_id: str, principal_id: str, *, lock: bool = False) -> Creative | None:
+        """Get a creative by its ID and principal within the tenant.
+
+        With *lock*, the row is read ``FOR UPDATE``: another writer of it waits until this
+        unit ends, and this read waits for one that holds it, then sees what it committed.
+        """
+        stmt = select(Creative).where(
+            Creative.tenant_id == self._tenant_id,
+            Creative.principal_id == principal_id,
+            Creative.creative_id == creative_id,
+        )
+        return self._session.scalars(stmt.with_for_update() if lock else stmt).first()
 
     def get_by_ids(self, creative_ids: list[str], principal_id: str) -> list[Creative]:
         """Get multiple creatives by their IDs for a principal within the tenant.
@@ -757,19 +762,6 @@ class CreativeAssignmentRepository:
     # ------------------------------------------------------------------
     # Cross-model lookups (for assignment workflow)
     # ------------------------------------------------------------------
-
-    def find_package_with_media_buy(self, package_id: str) -> tuple[MediaPackage, MediaBuy] | None:
-        """Find a package and its parent media buy within the tenant.
-
-        Delegates to MediaBuyRepository — all MediaPackage queries are owned by
-        that repository per the no-raw-MediaPackage-select guard.
-
-        Returns (MediaPackage, MediaBuy) tuple or None if not found.
-        """
-        from src.core.database.repositories.media_buy import MediaBuyRepository
-
-        mb_repo = MediaBuyRepository(self._session, self._tenant_id)
-        return mb_repo.find_package_with_media_buy(package_id)
 
     def get_creative_by_id(self, creative_id: str, principal_id: str) -> Creative | None:
         """Get a creative by its full composite key (tenant + principal + creative_id).

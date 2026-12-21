@@ -28,12 +28,18 @@ For a minimal working deployment:
 ```bash
 # Required
 DATABASE_URL=postgresql://user:password@host:5432/adcp
+ENCRYPTION_KEY=your-fernet-key   # the image entrypoint refuses to start without it; see Security
+
+# Required for the first sign-in to the Admin UI (there is no password login)
+GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=your-client-secret
+SUPER_ADMIN_EMAILS=you@example.com
 
 # Optional - AI features
 GEMINI_API_KEY=your-key
 ```
 
-Authentication is configured **per-tenant** in the Admin UI. No OAuth environment variables are required.
+[Deployment OAuth](#deployment-oauth) explains what the sign-in variables are for.
 
 ## Authentication
 
@@ -45,9 +51,7 @@ Each tenant configures their own SSO provider in the Admin UI (**Users & Access*
 
 1. Start the system. The first startup creates a default tenant with Setup Mode enabled.
 2. Log in with Google as one of the `SUPER_ADMIN_EMAILS` addresses.
-3. Configure SSO in **Users & Access** - supports Google, Microsoft, or any OIDC provider (Okta, Auth0, Keycloak, and others) as Custom OIDC.
-4. Test your SSO login.
-5. Disable Setup Mode once SSO is working.
+3. Configure the tenant's SSO in **Users & Access** with the [SSO quick start](../user-guide/sso-setup.md#quick-start). It supports Google, Microsoft, or any OIDC provider (Okta, Auth0, Keycloak, and others) as Custom OIDC.
 
 See the [SSO setup guide](../user-guide/sso-setup.md) for detailed instructions.
 
@@ -55,39 +59,58 @@ See the [SSO setup guide](../user-guide/sso-setup.md) for detailed instructions.
 
 New tenants start with `auth_setup_mode=true`. Setup Mode lets a tenant complete an OIDC
 login *before* its SSO is enabled, so you can verify a provider before committing to it.
-It grants no credentials of its own — the first administrator signs in with the
-deployment's own OAuth (`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` or the generic
-`OAUTH_*` variables) plus `SUPER_ADMIN_EMAILS`.
+It grants no credentials of its own; see [Deployment OAuth](#deployment-oauth) for how the
+first administrator signs in.
 
-Once SSO is configured and tested, disable Setup Mode from the Users & Access page. After that, only SSO authentication works for that tenant.
+Once SSO is configured and tested, sign in through **Sign in with SSO** and disable Setup Mode from the Users & Access page. After that, **Sign in with SSO** works only while the tenant's SSO is enabled.
 
-### Legacy: global test mode
+### Deployment OAuth
 
-| Variable | Default | Description |
-|----------|---------|-------------|
+These variables configure the deployment's own OAuth client. The Admin UI signs people in through it unless a tenant's own SSO handles the sign-in. The first administrator of a tenant in Setup Mode signs in through it, and per-tenant SSO doesn't replace it.
 
-### Legacy: environment variable OAuth
-
-These variables configure a **global** OAuth provider shared by all tenants. For new deployments, use per-tenant SSO configuration instead.
+The following variables configure the client:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `GOOGLE_CLIENT_ID` | - | Google OAuth client ID (legacy) |
-| `GOOGLE_CLIENT_SECRET` | - | Google OAuth client secret (legacy) |
-| `OAUTH_DISCOVERY_URL` | - | OIDC discovery URL (legacy) |
-| `OAUTH_CLIENT_ID` | - | OAuth client ID (legacy) |
-| `OAUTH_CLIENT_SECRET` | - | OAuth client secret (legacy) |
-| `OAUTH_SCOPES` | `openid email profile` | OAuth scopes to request |
-| `OAUTH_PROVIDER` | `google` | Provider name for display |
+| `OAUTH_DISCOVERY_URL` | - | OIDC discovery URL of the provider |
+| `OAUTH_CLIENT_ID` | - | OAuth client ID |
+| `OAUTH_CLIENT_SECRET` | - | OAuth client secret |
+| `OAUTH_SCOPES` | `openid email profile` | Scopes to request with the `OAUTH_*` credentials |
+| `OAUTH_PROVIDER` | `google` | Provider name. Without `OAUTH_DISCOVERY_URL`, `google` or `microsoft` selects that provider's discovery URL |
+| `GOOGLE_CLIENT_ID` | - | Google OAuth client ID, read when the `OAUTH_*` credentials don't form a complete configuration |
+| `GOOGLE_CLIENT_SECRET` | - | Google OAuth client secret, read with `GOOGLE_CLIENT_ID` |
+| `GOOGLE_OAUTH_REDIRECT_URI` | - | Callback URL that the deployment's sign-in sends to the provider. Register the same URL with the OAuth client |
 
-### Legacy: super admin access control
+The Admin UI uses the first complete configuration in the following order:
+
+1. `OAUTH_DISCOVERY_URL`, `OAUTH_CLIENT_ID`, and `OAUTH_CLIENT_SECRET`
+2. `OAUTH_CLIENT_ID` and `OAUTH_CLIENT_SECRET`, with `OAUTH_PROVIDER` set to `google` or `microsoft`
+3. `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, the older Google-only spelling
+4. A `client_secret.json` file of Google OAuth credentials in the application's root directory
+
+Without `GOOGLE_OAUTH_REDIRECT_URI`, the global sign-in builds the callback URL from the
+request's host. In production, unless `SKIP_NGINX` is set, the callback is always under
+`/admin`. Otherwise it keeps the path that the sign-in starts from, so a deployment whose
+Admin UI answers under `/admin/` and at the root, such as the Docker Compose stack, needs
+both `<host>/admin/auth/google/callback` and `<host>/auth/google/callback` registered with
+the OAuth client. In production, a tenant's sign-in uses
+`https://<SALES_AGENT_DOMAIN>/admin/auth/google/callback`. Outside production, a tenant's
+sign-in ignores the setting and uses the request's host.
+
+### Super admin access control
+
+A super admin reaches every tenant in the Admin UI. The following variables name the super admins:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SUPER_ADMIN_EMAILS` | - | Comma-separated super admin emails. **Deprecated - use per-tenant user management.** |
-| `SUPER_ADMIN_DOMAINS` | - | Comma-separated domains for admin access. **Deprecated.** |
+| `SUPER_ADMIN_EMAILS` | - | Comma-separated super admin emails |
+| `SUPER_ADMIN_DOMAINS` | - | Comma-separated email domains whose users are super admins |
 
-> **Note**: Per-tenant SSO configuration replaces `SUPER_ADMIN_EMAILS`. Users are managed per-tenant on the Users & Access page, with authorized emails and domains configured per-tenant.
+The Admin UI checks these variables before the `super_admin_emails` and `super_admin_domains` rows of the `TenantManagementConfig` table.
+
+> **Note**: Per-tenant SSO and the **Users & Access** page control who reaches one tenant. Neither grants super admin access.
+
+> Super admin is granted only to a session from the deployment's own sign-in (Google or the `OAUTH_*` provider above). A session from a tenant's own SSO is limited to that tenant and is never a super admin, even for an address listed here.
 
 ---
 
@@ -123,13 +146,13 @@ Or use individual variables:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SKIP_MIGRATIONS` | `false` | Skip automatic migrations on startup |
+| `SKIP_MIGRATIONS` | `false` | Skip automatic migrations on startup; run `python scripts/ops/migrate.py` as its own step before starting the new version |
 
 ---
 
 ## AI features
 
-AI features (creative review, product suggestions) are configured **per-tenant** in the Admin UI. Each tenant sets their own Gemini API key.
+AI features (advertising policy checks, creative review, product ranking, AI order naming) are configured **per-tenant** in the Admin UI under Settings → Integrations → AI Services. A tenant can use any supported provider (Google Gemini, Anthropic, OpenAI and others); a key stored in the legacy per-tenant Gemini column still works.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -156,6 +179,8 @@ For GAM adapter integration:
 | `GCP_PROJECT_ID` | - | GCP project ID for service account management |
 | `GOOGLE_APPLICATION_CREDENTIALS` | - | Path to GCP service account JSON file |
 | `GOOGLE_APPLICATION_CREDENTIALS_JSON` | - | GCP service account credentials as JSON string |
+| `GAM_QUOTA_BACKOFF_BASE_SECONDS` | `5` | Seconds to wait before calling GAM again after it refuses a call with `QuotaError.EXCEEDED_QUOTA`. The wait doubles on each further refusal, until the waits would pass `GAM_QUOTA_RETRY_BUDGET_SECONDS` |
+| `GAM_QUOTA_RETRY_BUDGET_SECONDS` | `20` | The most seconds one GAM call waits in total while GAM refuses it with `QuotaError.EXCEEDED_QUOTA`. When the next wait would pass it, the call fails with `RATE_LIMITED` |
 
 ---
 
@@ -166,7 +191,7 @@ For GAM adapter integration:
 | `ADCP_MULTI_TENANT` | `false` | Enable multi-tenant mode, where the `Host` selects the tenant |
 | `SALES_AGENT_DOMAIN` | - | Base domain for tenant subdomains (for example, `sales-agent.example.com`). Also scopes session cookies across subdomains. |
 | `ADMIN_DOMAIN` | - | Domain where the Admin UI is accessible (for example, `admin.sales-agent.example.com`) |
-| `SUPER_ADMIN_DOMAIN` | - | Email domain whose users get super admin access |
+| `SUPER_ADMIN_DOMAIN` | - | Email domain that sign-in treats as super admin. The access checks ignore it, and so does the page that lists every tenant, so grant super admin access with `SUPER_ADMIN_DOMAINS`, as [Super admin access control](#super-admin-access-control) describes. No tenant can authorize this domain, in any spelling, on the settings page or the **Users & Access** page; the **Account** section of the settings page also refuses an address in it |
 | `TLS_ASK_ENABLED` | `false` | Mount `GET /tls/ask`, the endpoint an on-demand TLS proxy (Caddy) asks before issuing a certificate for a host. Off, the path answers 404. Needed only behind such a proxy; see [Caddy on-demand TLS](multi-tenant.md#caddy-on-demand-tls-no-wildcard-certificate). |
 
 ### SSO requirements by deployment mode
@@ -196,18 +221,17 @@ in every deployment: properties come only from it.
 
 ### Demo data
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `CREATE_DEMO_TENANT` | `false` | **Local testing only.** Creates a "Demo Sales Agent" tenant with the mock adapter. Do NOT use in production. |
-| `CREATE_SAMPLE_DATA` | `false` | Create sample products, media buys, and related records (requires the demo tenant) |
+No variable creates a tenant: the server provisions nothing when it starts. For a local demo,
+`docker compose --profile demo up` runs `scripts/setup/demo_tenant.py`, which creates a demo
+tenant on an empty database. See [quickstart step 6](../quickstart.md#6-create-a-tenant) and
+[Single-tenant deployment](single-tenant.md#first-time-setup).
 
 ### Security
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ENCRYPTION_KEY` | - | Fernet key for encrypting stored secrets (OIDC client secrets, API keys, GAM service account JSON and GAM OAuth refresh tokens). The application refuses to encrypt or decrypt without it, so every deployment with a GAM tenant needs it, whichever GAM authentication method the tenant uses. The database migration that encrypts existing GAM refresh tokens stops if they exist and this is not set. Keep it stable: changing it makes the stored secrets unreadable. Generate with `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'` |
+| `ENCRYPTION_KEY` | - | Fernet key for encrypting stored secrets (OIDC client secrets, API keys, GAM service account JSON and GAM OAuth refresh tokens). The container refuses to start without it, and the application refuses to encrypt or decrypt without it, so every deployment with a GAM tenant needs it, whichever GAM authentication method the tenant uses. The database migration that encrypts existing GAM refresh tokens stops if they exist and this is not set. Keep it stable: changing it makes the stored secrets unreadable. Generate with `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'` |
 | `FLASK_SECRET_KEY` | auto-generated at startup | Flask session secret. Set it explicitly so sessions survive restarts and work across multiple processes. |
-| `WEBHOOK_SECRET` | - | Secret for verifying incoming webhooks |
 
 ---
 
@@ -227,7 +251,6 @@ in every deployment: properties come only from it.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `FLASK_DEBUG` | `0` | Enable Flask debug mode |
-| `FLASK_ENV` | `production` | Flask environment |
 | `ADCP_TESTING` | `false` | A test deployment. Selects, at composition: the reference-formats creative registry (no creative agent is dialled), the debug and reset routes, loopback webhook targets, the mock ad server's seeded delivery rows, the setup checklist counting the mock adapter as configured, and relaxed brand validation in `get_products`. Each is a named property on the settings; nothing reads the flag itself. |
 
 ### Service startup
@@ -258,11 +281,11 @@ Set these through your platform's secret store (for example, `fly secrets set`) 
 - `ENCRYPTION_KEY`
 - `GAM_OAUTH_CLIENT_ID`, `GAM_OAUTH_CLIENT_SECRET` (for GAM integration)
 - `GOOGLE_APPLICATION_CREDENTIALS_JSON` (for GAM service accounts)
+- `OAUTH_CLIENT_SECRET` or `GOOGLE_CLIENT_SECRET` (for the deployment's own sign-in)
 - `APPROXIMATED_API_KEY`
-- `WEBHOOK_SECRET`
 - `FLASK_SECRET_KEY`
 
-> **Note**: Admin OAuth credentials (`GOOGLE_CLIENT_ID` and the other legacy OAuth variables) are configured per-tenant in the Admin UI instead of environment variables.
+> **Note**: Each tenant's own SSO credentials live in the database, encrypted with `ENCRYPTION_KEY`. You enter them on the Users & Access page.
 
 ### Non-sensitive configuration
 
@@ -271,7 +294,6 @@ These can live in `fly.toml`, `docker-compose.yml`, or similar config files:
 - `ENVIRONMENT`, `PRODUCTION`
 - `ADCP_MULTI_TENANT`, `SALES_AGENT_DOMAIN`, `ADMIN_DOMAIN`
 - `ADMIN_UI_URL`
-- `CREATE_DEMO_TENANT`
 - `SKIP_NGINX`, `SKIP_CRON`
 
 ### Variables with sensible defaults

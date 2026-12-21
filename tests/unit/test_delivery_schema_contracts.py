@@ -238,6 +238,7 @@ class TestAdapterPackageDelivery:
             "package_id",
             "impressions",
             "spend",
+            "clicks",
             "by_placement",
             "by_geo",
             "by_device_type",

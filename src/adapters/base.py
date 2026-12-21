@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -38,6 +38,8 @@ from src.core.schemas import (
     PushNotificationConfig,
     ReportingPeriod,
 )
+from src.core.stored_package import StoredPackage
+from src.core.traffic_carrier import AdapterCreativeAsset, CreativesByPackage
 from src.core.validation_helpers import package_field_path
 
 # Return type of AdServerAdapter._require_config — preserves the caller's value type.
@@ -165,6 +167,8 @@ class AdapterCapabilities:
 
     # Creatives: sync_creatives pushes an approved creative assigned to a booked package
     supports_creative_trafficking: bool = False
+    # Creatives: its ad server takes an html5 creative's zip bytes, which core fetches before booking
+    uploads_html5_bundles: bool = False
 
 
 class BaseConnectionConfig(BaseModel):
@@ -315,6 +319,41 @@ class AdapterUpdateResult(BaseModel):
 
     media_buy_id: str
     affected_packages: list[AffectedPackage]
+
+
+@dataclass(frozen=True)
+class BookedPackage:
+    """One package of a buy as the seller stored it: its id, budget and pricing terms.
+
+    ``pricing_info`` is ``MediaPackage.package_config["pricing_info"]`` as written at create
+    (``pricing_info_for``); ``unit_price`` is its one reader.
+    """
+
+    package_id: str
+    budget: float | None
+    pricing_info: Mapping[str, Any] | None
+
+
+@dataclass(frozen=True)
+class BookedBuy:
+    """A buy as the seller stored it, handed to ``get_media_buy_delivery`` by the delivery report.
+
+    The report has already read these rows for its own answer, so it passes them on rather
+    than have an adapter open a second database session inside the report's unit of work.
+    An adapter that asks its ad server ignores it; the mock adapter, whose simulated ad
+    server has no state of its own that survives a restart, simulates delivery from it.
+
+    ``status`` is the canonical lifecycle status (``resolve_canonical_status``), and
+    ``last_changed_at`` the row's ``updated_at``: the latest instant the status can have been
+    set, which is all the store says about when a buy was paused or canceled.
+    """
+
+    media_buy_id: str
+    flight_start: datetime
+    flight_end: datetime
+    status: str
+    last_changed_at: datetime | None
+    packages: tuple[BookedPackage, ...]
 
 
 class CreativeEngineAdapter(ABC):
@@ -522,12 +561,23 @@ class AdServerAdapter(ABC):
         start_time: datetime,
         end_time: datetime,
         package_pricing_info: dict[str, dict] | None = None,
+        *,
+        creatives_by_package: CreativesByPackage,
     ) -> list[ErrorProblem]:
-        """Pre-validate a media buy request without creating anything.
+        """Pre-validate a media buy request without creating anything: the one pre-booking seam.
 
-        Called before adapter execution to catch
-        adapter-specific constraint violations early. Override in
+        Called once, before the adapter books anything, on the direct create and on the
+        approval replay alike (``_execute_adapter_media_buy_creation``). Override in
         subclasses to add adapter-specific validation.
+
+        *creatives_by_package* maps a package id to the creatives the buy names on it, each as
+        core's gate read it for that package. An adapter refuses here a creative it cannot
+        traffic on its package, as a problem whose subject is the creative and whose
+        ``package_id`` is the package; core builds the error and points it at the request
+        (``exceptions.problems_refusal``). An adapter constructs no error for it. A typed
+        error (``AdCPSalesAgentError``) the check raises instead is treated by core as a
+        refusal before booking all the same: the check writes nothing, so on approval the
+        buy stays ``pending_approval``.
 
         Default implementation validates pricing model compatibility.
         Subclasses can override to add adapter-specific checks (e.g., impressions limits).
@@ -578,6 +628,8 @@ class AdServerAdapter(ABC):
         start_time: datetime,
         end_time: datetime,
         package_pricing_info: dict[str, dict] | None = None,
+        *,
+        creatives_by_package: CreativesByPackage | None = None,
     ) -> AdapterCreateResult:
         """Creates a new media buy on the ad server from selected packages.
 
@@ -588,6 +640,9 @@ class AdServerAdapter(ABC):
             end_time: Campaign end time
             package_pricing_info: Optional validated pricing information per package (AdCP PR #88)
                 Maps package_id → {pricing_model, rate, currency, is_fixed, bid_price}
+            creatives_by_package: The value ``validate_media_buy_request`` was handed, so an
+                adapter that sizes its line items from the creatives sizes them from the
+                carriers its check planned. ``None`` when the caller names no creatives.
 
         Returns:
             AdapterCreateResult with the ad server's ids. Failures are raised as
@@ -597,7 +652,7 @@ class AdServerAdapter(ABC):
 
     @abstractmethod
     def add_creative_assets(
-        self, media_buy_id: str, assets: list[dict[str, Any]], today: datetime
+        self, media_buy_id: str, assets: list[AdapterCreativeAsset], today: datetime
     ) -> list[AssetStatus]:
         """Adds creative assets to an existing media buy."""
         pass
@@ -626,9 +681,12 @@ class AdServerAdapter(ABC):
 
     @abstractmethod
     def get_media_buy_delivery(
-        self, media_buy_id: str, date_range: ReportingPeriod, today: datetime
+        self, media_buy_id: str, date_range: ReportingPeriod, today: datetime, *, booked: BookedBuy | None = None
     ) -> AdapterGetMediaBuyDeliveryResponse:
-        """Gets delivery data for a media buy."""
+        """Gets delivery data for a media buy.
+
+        *booked* is the buy as the seller stored it, when the caller has it (``BookedBuy``).
+        """
         pass
 
     def get_packages_snapshot(
@@ -654,31 +712,18 @@ class AdServerAdapter(ABC):
         package_id: str | None,
         budget: int | None,
         today: datetime,
+        *,
+        packages: Sequence[StoredPackage],
     ) -> AdapterUpdateResult:
         """Updates a media buy with a specific action.
 
+        *packages* is every package of the buy as the seller stores it, read by the caller
+        inside its unit of work: an adapter reads what it needs from them and opens no
+        session. The caller writes the seller's own record of the change (the package's
+        ``budget`` and ``paused``) once the ad server accepts; an adapter changes only the
+        ad server.
+
         Failures are raised as AdCPSalesAgentError subclasses, never returned.
-        """
-        pass
-
-    def get_config_ui_endpoint(self) -> str | None:
-        """
-        Returns the endpoint path for this adapter's configuration UI.
-        If None, the adapter doesn't provide a custom UI.
-
-        Example: "/adapters/gam/config"
-        """
-        return None
-
-    def register_ui_routes(self, app):
-        """
-        Register Flask routes for this adapter's configuration UI.
-        Called during app initialization if the adapter provides UI.
-
-        Example:
-        @app.route('/adapters/gam/config/<tenant_id>/<product_id>')
-        def gam_product_config(tenant_id, product_id):
-            return render_template('gam_config.html', ...)
         """
         pass
 

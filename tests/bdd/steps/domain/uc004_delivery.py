@@ -30,6 +30,7 @@ from tests.bdd.steps._outcome_helpers import (
     wire_entry,
     wire_field,
     wire_lookup,
+    wire_matching_entries,
 )
 from tests.bdd.steps.generic._dispatch import dispatch_request
 from tests.bdd.steps.generic._relative_day import relative_day
@@ -2158,7 +2159,7 @@ def then_no_error_for_mb(ctx: dict, mb_id: str) -> None:
     ctx-presence check would report a failure for THIS id whenever another id in the
     same response had one.
     """
-    named = [err for err in wire_advisory_errors(ctx) if (err.get("details") or {}).get("media_buy_id") == mb_id]
+    named = wire_matching_entries(wire_advisory_errors(ctx), **{"details.media_buy_id": mb_id})
     assert not named, f"Response errors[] names media buy {mb_id!r}: {named}"
 
 
@@ -3782,6 +3783,20 @@ def _assert_wire_delivery_totals(ctx: dict, mb_id: str, *, impressions: int, spe
     )
 
 
+@then(
+    parsers.parse(
+        'the delivery report for "{mb_id}" counts {clicks:d} clicks at a click-through rate of {ctr:g}, '
+        "all in its one package"
+    )
+)
+def then_delivery_clicks(ctx: dict, mb_id: str, clicks: int, ctr: float) -> None:
+    """The buy's totals carry *clicks* and *ctr*, and its one package carries the same clicks."""
+    entry = wire_entry(ctx, "media_buy_deliveries", media_buy_id=mb_id)
+    totals = entry.get("totals") or {}
+    assert (totals.get("clicks"), totals.get("ctr")) == (clicks, pytest.approx(ctr)), totals
+    assert [package.get("clicks") for package in entry.get("by_package") or []] == [clicks], entry.get("by_package")
+
+
 @then(parsers.parse('the delivery report for "{mb_id}" has exactly these packages:'))
 def then_delivery_report_has_packages(ctx: dict, mb_id: str, datatable: list[list[str]]) -> None:
     """The buy's ``by_package`` is exactly the table's packages, each with the stated figures."""
@@ -4469,6 +4484,7 @@ def _seed_valid_account_if_named(ctx: dict, value: str) -> None:
             brand_domain=_VALID_BRAND_DOMAIN,
             operator=_VALID_OPERATOR,
         )
+        _book_seeded_buys_on(ctx, _VALID_ACCOUNT_ID)
         return
 
     # Natural key (brand + operator), optionally sandbox:true. Non-sandbox and
@@ -4481,15 +4497,29 @@ def _seed_valid_account_if_named(ctx: dict, value: str) -> None:
         and parsed.get("operator") == _VALID_OPERATOR
     ):
         sandbox = bool(parsed.get("sandbox", False))
+        account_id = f"acc-acme-corp{'-sandbox' if sandbox else ''}"
         seed_account_with_access(
             tenant,
             principal,
-            account_id=f"acc-acme-corp{'-sandbox' if sandbox else ''}",
+            account_id=account_id,
             status="active",
             brand_domain=_VALID_BRAND_DOMAIN,
             operator=_VALID_OPERATOR,
             sandbox=sandbox,
         )
+        _book_seeded_buys_on(ctx, account_id)
+
+
+def _book_seeded_buys_on(ctx: dict, account_id: str) -> None:
+    """The scenario's media buys belong to the account its valid request names.
+
+    get_media_buy_delivery.mdx (3.2.7), ``account``: "Only returns media buys belonging to
+    this account". A valid account row expects the scenario's buy back, so that buy is the
+    named account's; the factory's default account would be another account's buy.
+    """
+    for mb_id in ctx.get("media_buys", {}):
+        _seeded_media_buy(ctx, mb_id).account_id = account_id
+    ctx["env"]._commit_factory_data()
 
 
 def _dispatch_partition(ctx: dict, field: str, value: str) -> None:

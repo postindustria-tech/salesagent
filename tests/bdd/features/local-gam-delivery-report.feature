@@ -19,8 +19,10 @@
 # GoogleAdManager adapter and only Google's SOAP client and report download stood in. The
 # buyer observes the outcome on the get_media_buy_delivery response.
 #
-# Transports: a2a, mcp and rest. The live server has no stand-in GAM network, so the setup
-# declares itself unrealizable on e2e (GamSellerMixin.sell_through_gam).
+# Transports: a2a, mcp and rest. On e2e the tenant
+# sells on the GAM network the environment configures, and each GAM Then reads it back
+# (tests/harness/gam_network.py); a Given the configured network cannot be made into
+# declares that with its own reason (GamSellerMixin).
 #
 # @source repo=adcp ref=v3.2.7 path=docs/media-buy/task-reference/get_media_buy_delivery.mdx
 # @source repo=adcp ref=v3.2.7 path=dist/compliance/3.2.7/protocols/media-buy/scenarios/delivery_reporting.yaml pointer=/phases/simulate_and_verify
@@ -39,6 +41,18 @@ Feature: get_media_buy_delivery reports a Google Ad Manager buy while GAM has no
     And the response should include the media buy status "active"
     And the media_buy_deliveries entry for "mb-001" omits the "expected_availability" field
     And the response should not include an error for "mb-001"
+
+  # core/delivery-metrics.json: clicks is "Total clicks" and ctr the "Click-through rate
+  # (clicks/impressions)", between 0 and 1. GAM's report counts clicks per line item
+  # (AD_SERVER_CLICKS), so the buy and the package booked as that line item carry them.
+  @T-UC-004-local-gam-clicks @extension
+  Scenario: The clicks GAM has reported are the buy's and its package's clicks
+    Given the seller reports delivery from Google Ad Manager, which has reported 1200 impressions, 4.80 spend and 36 clicks so far for the buyer's advertiser "3000001"
+    And a media buy "mb-001" owned by "buyer-001" with status "active"
+    And the media buy "mb-001" is booked in Google Ad Manager as the line item that report names
+    When the Buyer Agent requests delivery metrics for media_buy_ids ["mb-001"]
+    Then the response is compliant with the get_media_buy_delivery spec
+    And the delivery report for "mb-001" counts 36 clicks at a click-through rate of 0.03, all in its one package
 
   @T-UC-004-local-gam-nothing-reported @extension
   Scenario: A buy GAM has not reported yet is returned with zero delivery

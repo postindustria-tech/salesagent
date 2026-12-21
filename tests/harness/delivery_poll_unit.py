@@ -13,6 +13,7 @@ Usage::
 Available mocks via env.mock:
     "uow"       -- MediaBuyUoW class mock
     "adapter"    -- get_adapter mock
+    "adapter_config" -- read_adapter_config mock (the adapter config row)
 """
 
 from __future__ import annotations
@@ -48,6 +49,9 @@ class DeliveryPollEnv(DeliveryDispatchMixin, DeliveryPollMixin, BaseTestEnv):
         "adapter": f"{MODULE}.get_adapter",
         "circuit_open": f"{MODULE}._is_circuit_breaker_open",
         "delivery_repo": f"{MODULE}.DeliveryRepository",
+        # The adapter config row the simulating adapter is built from: read from the
+        # database, which this env replaces with the mocked unit of work above.
+        "adapter_config": f"{MODULE}.read_adapter_config",
     }
 
     def __init__(self, **kwargs: Any) -> None:
@@ -71,6 +75,8 @@ class DeliveryPollEnv(DeliveryDispatchMixin, DeliveryPollMixin, BaseTestEnv):
 
         # Packages: the rows add_buy registers.
         serve_package_rows(self._uow_instance.media_buys, self._packages)
+        # No buy of this env is booked on a sandbox account.
+        self._uow_instance.media_buys.sandbox_media_buy_ids.return_value = set()
 
         # Circuit breaker: CLOSED. A bare MagicMock return value is TRUTHY, so leaving it
         # unset runs every test in this env with the breaker OPEN — which rewrites an

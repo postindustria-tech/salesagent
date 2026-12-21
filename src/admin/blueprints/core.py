@@ -11,21 +11,21 @@ from flask import (
     redirect,
     render_template,
     request,
-    send_from_directory,
     session,
     url_for,
 )
-from sqlalchemy import select, text
+from sqlalchemy import select
 
-from src.admin.utils import require_auth
+from src.admin.utils import is_super_admin, require_auth
 from src.admin.utils.audit_decorator import log_admin_action
-from src.admin.utils.operator_errors import safe_error_message
+from src.admin.utils.helpers import session_caller_email
 from src.core.config import get_settings
-from src.core.database.database_session import get_db_session
+from src.core.database.database_session import check_database_health, get_db_session
 from src.core.database.integrity import resolve_or_write
 from src.core.database.models import Tenant
 from src.core.database.repositories import TenantLookupRepository
 from src.core.http_utils import requested_host
+from src.services.tenant_provisioning import TenantSetup, build_tenant
 
 logger = logging.getLogger(__name__)
 
@@ -48,11 +48,35 @@ def get_tenant_from_hostname():
 
     A host under ``admin.`` names the admin domain itself, not a tenant.
     """
-    host = requested_host(request.headers)
-    if not host or host.startswith("admin."):
+    host = _tenant_host()
+    if host is None:
         return None
     with get_db_session() as db_session:
         return TenantLookupRepository(db_session).find_active_by_virtual_host(host)
+
+
+def _tenant_host() -> str | None:
+    """The request's host when it could name a tenant: present and not the ``admin.`` domain."""
+    host = requested_host(request.headers)
+    if not host or host.startswith("admin."):
+        return None
+    return host
+
+
+def single_tenant_admin_tenant() -> Tenant | None:
+    """The tenant a single-tenant deployment's Admin UI serves, or None.
+
+    The tenant this request's host names, else the deployment's one active tenant whatever
+    its id. Nothing creates a ``default`` tenant any more (#2260): the first one comes from
+    ``setup_tenant``, the demo profile (``demo``) or a super admin. None means the database
+    holds no active tenant, or several and the host names none of them; the caller then
+    takes the multi-tenant path (sign in, then the super admin's tenant list).
+    """
+    host = _tenant_host()
+    with get_db_session() as db_session:
+        lookup = TenantLookupRepository(db_session)
+        tenant = lookup.find_active_by_virtual_host(host) if host else None
+        return tenant or lookup.find_sole_active()
 
 
 def render_super_admin_index():
@@ -195,8 +219,7 @@ def index():
     # Single-tenant mode: root URL ALWAYS shows the landing page (public API info)
     # Admin UI is only accessible at /admin/
     if is_single_tenant_mode():
-        with get_db_session() as db_session:
-            tenant = db_session.scalars(select(Tenant).filter_by(tenant_id="default")).first()
+        tenant = single_tenant_admin_tenant()
         if tenant:
             from src.landing.landing_page import generate_tenant_landing_page
 
@@ -210,7 +233,7 @@ def index():
             }
             html_content = generate_tenant_landing_page(tenant_dict)
             return Response(html_content, mimetype="text/html")
-        # No default tenant yet - redirect to login to set up
+        # No tenant to show yet: sign in, where a super admin can create one
         return redirect(url_for("auth.login"))
 
     # Multi-tenant mode below - behavior depends on authentication
@@ -250,8 +273,9 @@ def index():
         # Redirect to tenant dashboard with tenant_id
         return redirect(url_for("tenants.dashboard", tenant_id=tenant.tenant_id))
 
-    # Check if user is super admin (multi-tenant only)
-    if session.get("role") == "super_admin":
+    # Check if user is super admin (multi-tenant only). Asked of is_super_admin, which
+    # rechecks a cached answer, and never read off the role the sign-in stored.
+    if is_super_admin(session_caller_email()):
         # Super admin - show all active tenants with configuration and activity status
         return render_super_admin_index()
 
@@ -276,10 +300,14 @@ def admin_index():
 
     logger.debug("admin_index hit, session_keys=%s, has_user=%s", list(session.keys()), "user" in session)
 
-    # Single-tenant mode: always redirect to default tenant dashboard
-    # (the @require_tenant_access decorator handles auth redirect)
+    # Single-tenant mode: redirect to the deployment's tenant dashboard (the
+    # @require_tenant_access decorator handles the auth redirect). With no tenant to name --
+    # an empty database, or several tenants and a host naming none -- fall through to the
+    # multi-tenant path: sign in, then a super admin sees the tenant list and can create one.
     if is_single_tenant_mode():
-        return redirect(url_for("tenants.dashboard", tenant_id="default"))
+        tenant = single_tenant_admin_tenant()
+        if tenant is not None:
+            return redirect(url_for("tenants.dashboard", tenant_id=tenant.tenant_id))
 
     # Multi-tenant mode: check authentication
     if "user" not in session:
@@ -291,7 +319,7 @@ def admin_index():
         return redirect(url_for("auth.login"))
 
     # Multi-tenant mode: check for tenant context or show tenant selector
-    if session.get("role") == "super_admin":
+    if is_super_admin(session_caller_email()):
         # Super admin - delegate directly to index() handler instead of redirecting
         # Redirecting to core.index would create an infinite loop because index()
         # delegates back to admin_index() when script_root == "/admin"
@@ -306,85 +334,22 @@ def admin_index():
     return redirect(url_for("auth.select_tenant"))
 
 
-@core_bp.route("/debug/headers")
-def debug_headers():
-    """Debug endpoint to inspect all incoming headers (for Approximated routing testing)."""
-    headers_dict = dict(request.headers)
-    detected_tenant = get_tenant_from_hostname()
-
-    debug_info = {
-        "all_headers": headers_dict,
-        "detected_tenant": (
-            {
-                "tenant_id": detected_tenant.tenant_id if detected_tenant else None,
-                "name": detected_tenant.name if detected_tenant else None,
-                "subdomain": detected_tenant.subdomain if detected_tenant else None,
-                "virtual_host": detected_tenant.virtual_host if detected_tenant else None,
-            }
-            if detected_tenant
-            else None
-        ),
-        "routing_analysis": {
-            "host_header": request.headers.get("Host"),
-            "x_forwarded_host": request.headers.get("X-Forwarded-Host"),
-            "x_original_host": request.headers.get("X-Original-Host"),
-            "x_forwarded_for": request.headers.get("X-Forwarded-For"),
-            "user_agent": request.headers.get("User-Agent"),
-        },
-        "request_info": {
-            "remote_addr": request.remote_addr,
-            "url": request.url,
-            "path": request.path,
-            "method": request.method,
-        },
-    }
-
-    return jsonify(debug_info)
-
-
 @core_bp.route("/health")
 def health():
-    """Health check endpoint."""
-    try:
-        with get_db_session() as db_session:
-            db_session.execute(text("SELECT 1"))
-            return "OK", 200
-    except Exception as e:
-        logger.error(f"Health check failed: {e}")
-        return f"Database connection failed: {str(e)}", 500
+    """Health check endpoint: a fixed answer, and a log line without a traceback when the database is down."""
+    healthy, _ = check_database_health(force=True)
+    if not healthy:
+        return "Database connection failed", 500
+    return "OK", 200
 
 
 @core_bp.route("/health/config")
 def health_config():
     """Configuration health check endpoint."""
-    try:
-        from src.core.startup import validate_startup_requirements
+    from src.core.startup import configuration_health
 
-        validate_startup_requirements()
-        return (
-            jsonify(
-                {
-                    "status": "healthy",
-                    "service": "admin-ui",
-                    "component": "configuration",
-                    "message": "All configuration validation passed",
-                }
-            ),
-            200,
-        )
-    except Exception as e:
-        logger.error(f"Configuration health check failed: {e}")
-        return (
-            jsonify(
-                {
-                    "status": "unhealthy",
-                    "service": "admin-ui",
-                    "component": "configuration",
-                    "error": safe_error_message(e),
-                }
-            ),
-            500,
-        )
+    body, status = configuration_health("admin-ui")
+    return jsonify(body), status
 
 
 @core_bp.route("/metrics")
@@ -436,135 +401,99 @@ def create_tenant():
         return render_template("create_tenant.html")
 
     # Handle POST request
-    try:
-        # Get form data
-        tenant_name = request.form.get("name", "").strip()
-        subdomain = request.form.get("subdomain", "").strip()
-        virtual_host = request.form.get("virtual_host", "").strip()
-        ad_server = request.form.get("ad_server", "").strip() or None  # Default to None, not mock
+    # Get form data
+    tenant_name = request.form.get("name", "").strip()
+    subdomain = request.form.get("subdomain", "").strip()
+    virtual_host = request.form.get("virtual_host", "").strip()
+    ad_server = request.form.get("ad_server", "").strip() or None  # Default to None, not mock
 
-        if refusal := _missing_required_tenant_field(tenant_name, virtual_host):
-            flash(refusal, "error")
-            return render_template("create_tenant.html")
-
-        # Generate tenant ID if not provided
-        if not subdomain:
-            subdomain = tenant_name.lower().replace(" ", "_").replace("-", "_")
-            # Remove non-alphanumeric characters
-            subdomain = "".join(c for c in subdomain if c.isalnum() or c == "_")
-
-        tenant_id = f"tenant_{subdomain}"
-
-        with get_db_session() as db_session:
-            # Create new tenant
-            new_tenant = Tenant(
-                tenant_id=tenant_id,
-                name=tenant_name,
-                subdomain=subdomain,
-                virtual_host=virtual_host,
-                is_active=True,
-                ad_server=ad_server,
-                created_at=datetime.now(UTC),
-                updated_at=datetime.now(UTC),
-                # Set default measurement provider (Publisher Ad Server)
-                measurement_providers={"providers": ["Publisher Ad Server"], "default": "Publisher Ad Server"},
-            )
-
-            # Set default configuration based on ad server
-            if ad_server == "google_ad_manager":
-                # GAM requires additional configuration
-                new_tenant.gam_network_code = request.form.get("gam_network_code", "")
-                new_tenant.gam_refresh_token = request.form.get("gam_refresh_token", "")
-
-            # Set feature flags
-            new_tenant.max_daily_budget = float(request.form.get("max_daily_budget", "10000"))
-            new_tenant.enable_axe_signals = "enable_axe_signals" in request.form
-            new_tenant.human_review_required = "human_review_required" in request.form
-
-            # Set authorization settings
-            authorized_emails = request.form.get("authorized_emails", "")
-            email_list = [e.strip() for e in authorized_emails.split(",") if e.strip()]
-
-            # Automatically add the creator's email to authorized list
-            creator_email = session.get("user")
-            if creator_email and creator_email not in email_list:
-                email_list.append(creator_email)
-
-            # JSONType/JSONB columns take the list directly — json.dumps here
-            # stores a JSON-encoded STRING, which breaks the jsonb operators
-            # behind TenantConfigRepository's atomic list mutations.
-            if email_list:
-                new_tenant.authorized_emails = email_list  # noqa: authorized-list-assign — construction of a not-yet-persisted tenant, race-free
-
-            authorized_domains = request.form.get("authorized_domains", "")
-            if authorized_domains:
-                domain_list = [d.strip() for d in authorized_domains.split(",") if d.strip()]
-                new_tenant.authorized_domains = domain_list  # noqa: authorized-list-assign — construction of a not-yet-persisted tenant, race-free
-
-            conflict = resolve_or_write(
-                db_session,
-                conflict=lambda: _tenant_already_exists(db_session, tenant_id, subdomain),
-                write=lambda: db_session.add(new_tenant),
-                constraint=("tenants_pkey", "tenants_subdomain_key"),
-            )
-            if conflict is not None:
-                return conflict
-            db_session.commit()
-
-            # Note: No default principal created - principals must be added manually
-            # to map to real advertiser accounts in the ad server (GAM, Kevel, etc.)
-
-            flash(f"Tenant '{tenant_name}' created successfully!", "success")
-            return redirect(url_for("tenants.dashboard", tenant_id=tenant_id))
-
-    except Exception as e:
-        logger.error(f"Error creating tenant: {e}", exc_info=True)
-        flash(f"Error creating tenant: {safe_error_message(e)}", "error")
+    if refusal := _missing_required_tenant_field(tenant_name, virtual_host):
+        flash(refusal, "error")
         return render_template("create_tenant.html")
 
+    # Generate tenant ID if not provided
+    if not subdomain:
+        subdomain = tenant_name.lower().replace(" ", "_").replace("-", "_")
+        # Remove non-alphanumeric characters
+        subdomain = "".join(c for c in subdomain if c.isalnum() or c == "_")
 
-@core_bp.route("/static/<path:path>")
-def send_static(path):
-    """Serve static files."""
-    return send_from_directory("static", path)
+    tenant_id = f"tenant_{subdomain}"
+
+    with get_db_session() as db_session:
+        # Create new tenant
+        # Authorization is input to the shared builder; the model validates domains.
+        authorized_emails = request.form.get("authorized_emails", "")
+        email_list = [email.strip() for email in authorized_emails.split(",") if email.strip()]
+        creator_email = session.get("user")
+        if creator_email and creator_email not in email_list:
+            email_list.append(creator_email)
+        domains = [domain.strip() for domain in request.form.get("authorized_domains", "").split(",") if domain.strip()]
+
+        tenant_setup = TenantSetup(
+            tenant_id=tenant_id,
+            name=tenant_name,
+            subdomain=subdomain,
+            virtual_host=virtual_host,
+            is_active=True,
+            measurement_providers={"providers": ["Publisher Ad Server"], "default": "Publisher Ad Server"},
+            adapter=ad_server,
+            authorized_emails=email_list or None,
+            authorized_domains=domains,
+            auto_approve_format_ids=None,
+            enable_axe_signals="enable_axe_signals" in request.form,
+            human_review_required="human_review_required" in request.form,
+        )
+        new_tenant = build_tenant(tenant_setup, now=datetime.now(UTC))
+
+        # Set default configuration based on ad server
+        if ad_server == "google_ad_manager":
+            # GAM requires additional configuration
+            new_tenant.gam_network_code = request.form.get("gam_network_code", "")
+            new_tenant.gam_refresh_token = request.form.get("gam_refresh_token", "")
+
+        # Set feature flags
+        new_tenant.max_daily_budget = float(request.form.get("max_daily_budget", "10000"))
+
+        conflict = resolve_or_write(
+            db_session,
+            conflict=lambda: _tenant_already_exists(db_session, tenant_id, subdomain),
+            write=lambda: db_session.add(new_tenant),
+            constraint=("tenants_pkey", "tenants_subdomain_key"),
+        )
+        if conflict is not None:
+            return conflict
+        db_session.commit()
+
+        # Note: No default principal created - principals must be added manually
+        # to map to real advertiser accounts in the ad server (GAM, Kevel, etc.)
+
+        flash(f"Tenant '{tenant_name}' created successfully!", "success")
+        return redirect(url_for("tenants.dashboard", tenant_id=tenant_id))
 
 
 @core_bp.route("/admin/tenant/<tenant_id>/reactivate", methods=["POST"])
 @require_auth(admin_only=True)
 @log_admin_action("reactivate_tenant")
 def reactivate_tenant(tenant_id):
-    """Reactivate a deactivated tenant (super admin only)."""
-    try:
-        # Verify super admin
-        if session.get("role") != "super_admin":
-            flash("Only super admins can reactivate tenants", "error")
+    """Reactivate a deactivated tenant (super admin only, which ``require_auth(admin_only=True)`` checks)."""
+    with get_db_session() as db_session:
+        tenant = db_session.scalars(select(Tenant).filter_by(tenant_id=tenant_id)).first()
+
+        if not tenant:
+            flash("Tenant not found", "error")
             return redirect(url_for("core.index"))
 
-        with get_db_session() as db_session:
-            tenant = db_session.scalars(select(Tenant).filter_by(tenant_id=tenant_id)).first()
-
-            if not tenant:
-                flash("Tenant not found", "error")
-                return redirect(url_for("core.index"))
-
-            # Already active?
-            if tenant.is_active:
-                flash(f"Tenant '{tenant.name}' is already active", "warning")
-                return redirect(url_for("core.index"))
-
-            # Reactivate tenant
-            tenant.is_active = True
-            tenant.updated_at = datetime.now(UTC)
-            db_session.commit()
-
-            logger.info(
-                f"Tenant {tenant_id} ({tenant.name}) reactivated by super admin {session.get('user', 'unknown')}"
-            )
-
-            flash(f"Sales agent '{tenant.name}' has been reactivated successfully", "success")
+        # Already active?
+        if tenant.is_active:
+            flash(f"Tenant '{tenant.name}' is already active", "warning")
             return redirect(url_for("core.index"))
 
-    except Exception as e:
-        logger.error(f"Error reactivating tenant {tenant_id}: {e}", exc_info=True)
-        flash(f"Error reactivating sales agent: {safe_error_message(e)}", "error")
+        # Reactivate tenant
+        tenant.is_active = True
+        tenant.updated_at = datetime.now(UTC)
+        db_session.commit()
+
+        logger.info(f"Tenant {tenant_id} ({tenant.name}) reactivated by super admin {session.get('user', 'unknown')}")
+
+        flash(f"Sales agent '{tenant.name}' has been reactivated successfully", "success")
         return redirect(url_for("core.index"))

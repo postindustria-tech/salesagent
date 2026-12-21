@@ -27,23 +27,25 @@ The following diagram shows how a product's GAM configuration flows from creatio
 
 ```mermaid
 flowchart LR
-    Create["Product creation\n(Admin UI)"] --> Defaults["Smart defaults\nGAMProductConfigService"]
-    Defaults --> UI["GAM config UI\n/adapters/gam/config/..."]
-    UI --> Validate["validate_config()"]
-    Validate --> Buy["Media buy creation"]
-    Buy --> LI["GAM line item"]
+    Create["Product form\n(Admin UI)"] --> Defaults["Smart defaults\nGAMProductConfigService"]
+    Defaults --> Stored["implementation_config\nstored with the product"]
+    Stored --> Buy["Media buy creation"]
+    Buy --> Validate["validate_config()"]
+    Validate --> LI["GAM line item"]
 ```
 
 For where adapters sit in the overall system, see [Architecture](../../development/architecture.md). For the adapter interface itself, see [Creating an adapter](../creating-an-adapter.md).
 
 ## Quick start
 
-1. Create the product in the Admin UI (name, price, delivery type, formats). The system generates a default GAM configuration from the delivery type and formats.
-2. On the product edit page, click **Configure GAM Adapter** to open the GAM configuration UI.
-3. Use the inventory picker to select ad units or placements.
-4. Adjust priority and other settings if needed.
-5. Save the configuration.
-6. Create a media buy. The adapter creates the GAM line items from the stored configuration. If a product still has no configuration at media buy time, the system generates defaults then.
+1. In the Admin UI's inventory browser, click **Sync All** to sync the GAM inventory.
+2. Open the product form, as [Create a product](../../user-guide/products.md#create-a-product) describes.
+3. Under **Inventory Configuration**, click **Browse Ad Units** or **Browse Placements** and select the inventory.
+4. Set the pricing options. The first pricing option sets the delivery type: a fixed price is guaranteed, and an auction price is non-guaranteed.
+5. Click **Create Product**. The system generates a default GAM configuration from the delivery type and the formats, and stores it with the inventory you selected.
+6. Create a media buy. The adapter creates the GAM line items from the stored configuration. If a product has no configuration at media buy time, the system generates defaults then.
+
+For the sections of the product form that are not specific to GAM, such as the pricing options and the publisher properties, see [Product form](../../user-guide/products.md#product-form).
 
 ## Configuration workflow
 
@@ -85,30 +87,36 @@ Non-guaranteed products:
 }
 ```
 
-### GAM configuration UI
+### GAM settings on the product form
 
-Open the product edit page in the Admin UI and click **Configure GAM Adapter**. The UI is served at `/adapters/gam/config/<tenant_id>/<product_id>`.
+A tenant that uses GAM gets the GAM product form. You set a product's GAM settings on that form when you create or edit the product. The form has the following GAM controls:
 
-The UI provides the following features:
+- **Inventory Configuration**: An inventory profile, which supplies the ad units, the placements, the creative formats, and the publisher properties, or the ad units and placements that you select with **Browse Ad Units** and **Browse Placements**. The form stores a manual selection in `targeted_ad_unit_ids` and `targeted_placement_ids`.
+- **Include child ad units in targeting**: A checkbox that the form stores in `include_descendants`.
+- **Custom Targeting (Optional)**: Key-value targeting that the form stores in `custom_targeting_keys`.
 
-- Searchable inventory picker for ad units and placements
-- Priority selection (1-16)
-- Frequency cap configuration
-- Creative placeholder management
-- Custom targeting options
+**Browse Ad Units** and **Browse Placements** stay inactive until you sync the GAM inventory.
+
+To create an inventory profile, open **Settings > Inventory**, click **Browse Inventory**, and click **Create Profile** on the **Inventory Profiles** tab. The form's own **Create New** button does nothing. Known issue: [#2678](https://github.com/prebid/salesagent/issues/2678).
+
+The **GAM Line Item Configuration** section of the form has no input. The adapter selects the line item type of each package, as [Line item type selection](#line-item-type-selection) describes, and books that type's priority, which [Priority](#priority) lists.
+
+A product starts with the generated defaults. The form has no control for the other fields, such as `line_item_type`, `frequency_caps`, `creative_rotation_type`, and `delivery_rate_type`. When you edit a product, the form keeps the stored fields that it does not show.
 
 ### Validation
 
-`GAMProductConfigService.validate_config()` checks the configuration when you save it and again when a media buy is created:
+`GAMProductConfigService.validate_config()` checks the configuration when a media buy is created. It checks the following conditions:
 
 - `priority` and `creative_placeholders` are present.
 - `priority` is an integer between 1 and 16.
 - Every creative placeholder has a `width` and a `height`.
 - `line_item_type`, if present, is one of the valid values.
 
-If no inventory targeting is set, validation passes but the adapter logs a warning and falls back to the network root ad unit.
+An invalid configuration fails the media buy with `VALIDATION_ERROR`. The error names the product and the failed check.
 
-At media buy creation, a missing or invalid configuration fails with an explicit error message.
+Validation passes when the configuration names no ad unit and no placement. The adapter then refuses the media buy with `PRODUCT_UNAVAILABLE`, because every GAM line item must target ad units or placements.
+
+The product form does not run `validate_config()`. When you save a product, the form refuses ad unit IDs that are not numeric and custom targeting that GAM cannot take.
 
 ## Line item type selection
 
@@ -143,12 +151,8 @@ The authoritative field list is the `GAMImplementationConfig` schema in `src/ada
 
 - **Field**: `priority` (required)
 - **Type**: Integer, 1-16, where 1 is the highest priority
-- **Defaults**: 6 for guaranteed, 10 for non-guaranteed
-- **Guidelines**:
-  - 1-4: Reserved for emergency or critical campaigns
-  - 4-6: Guaranteed inventory
-  - 8-12: Non-guaranteed and price priority
-  - 16: House ads
+- **Stored default**: 6 for guaranteed, 10 for non-guaranteed. `generate_default_config()` stores it.
+- **Booked priority**: Validation requires the field, but the adapter does not read it. Known issue: [#2374](https://github.com/prebid/salesagent/issues/2374). The adapter books each line item at the priority of its line item type: 4 for `SPONSORSHIP`, 8 for `STANDARD`, 12 for `PRICE_PRIORITY`, `BULK`, and `NETWORK`, and 16 for `HOUSE`.
 
 #### Creative placeholders
 
@@ -188,8 +192,7 @@ The authoritative field list is the `GAMImplementationConfig` schema in `src/ada
 #### Inventory targeting
 
 - **Fields**: `targeted_ad_unit_ids`, `excluded_ad_unit_ids`, `targeted_placement_ids` (arrays of strings), `include_descendants` (boolean, default `true`)
-- **Behavior**: If no targeting is specified, the adapter uses the network root ad unit
-- **Best practice**: Always specify targeting for production campaigns. GAM requires numeric IDs.
+- **Behavior**: The adapter refuses a media buy for a product that has neither ad units nor placements. GAM requires numeric IDs.
 
 #### Frequency caps
 
@@ -246,7 +249,7 @@ The authoritative field list is the `GAMImplementationConfig` schema in `src/ada
 
   `keyId` is a numeric GAM custom targeting key ID. Each value is a numeric GAM value ID, or a value name, which is looked up in GAM and created if it does not exist. A value written `{"name": "..."}` is always a name, even when it is all digits.
   Two older formats are still read. In `{"<key_id>": "<value_name>"}` a `NOT_<key_id>` key excludes the value, and the value is always a name, even when it is all digits. `{"include": {"<key_id>": [values]}, "exclude": {...}, "operator": "AND"}` reads values the way the groups format does. The edit page shows a product stored in either one in the groups format, with a name of digits written `{"name": "..."}`, and saving stores the groups format.
-  A criterion with no values and a group with no criteria are ignored. Anything else GAM cannot take, such as a key that is not a numeric key ID or a field none of the formats has, is refused when the product is saved. A product already stored that way refuses every media buy with `CONFIGURATION_ERROR`; its edit page says so and keeps the stored targeting until new targeting is set.
+  A criterion with no values and a group with no criteria are ignored. Anything else GAM cannot take, such as a key that is not a numeric key ID or a field none of the formats has, is refused when the product is saved. A product already stored that way refuses every media buy with a `CONFIGURATION_ERROR` naming `custom_targeting_keys`, before anything is written to GAM, and a held buy the seller approves stays `pending_approval`; its edit page says so and keeps the stored targeting until new targeting is set.
 
 #### Non-guaranteed automation
 
@@ -254,9 +257,18 @@ The authoritative field list is the `GAMImplementationConfig` schema in `src/ada
 - **Values**: `automatic` (instant activation), `confirmation_required` (human approval, then automatic activation), `manual` (a human handles all steps)
 - **Defaults**: `manual` for guaranteed, `confirmation_required` for non-guaranteed
 
+#### Native style (creative template)
+
+- **Field**: `native_style_id` (optional)
+- **Value**: The id of a GAM creative template: the one this product's native placeholders name on the line item (`CreativePlaceholder.creativeTemplateId`). Write it as a string of digits (`"987654"`) or as a JSON number (`987654`). `null` or an empty string leaves it unset. It is a creative template's id, and the id of a native style does not work here: in GAM a native style has an id of its own and refers to its creative template (`NativeStyle.creativeTemplateId`).
+- **Any other value**: A value that is neither unset nor a positive whole number (letters, `0`, a decimal, `true`, a list) is refused with a `CONFIGURATION_ERROR` naming `native_style_id`, before anything is written to GAM. On `create_media_buy`, no media buy is created. When the seller approves a held buy, the approval fails and the buy stays `pending_approval`, so the seller can approve it again once the product is fixed.
+- **Booking**: When a line item is booked for this product, every native placeholder (`creativeSizeType: NATIVE`) gets this id as its `creativeTemplateId`. The Ad Manager API reference (v202602) says a placeholder's `creativeTemplateId` is required when its `creativeSizeType` is `NATIVE`, so set the field on every product that sells a native format. A placeholder placed from a format's own `creative_placeholder.creative_template_id` keeps that template. A line item booked before the field was set keeps the placeholders it was booked with.
+- **Native creatives**: The GAM adapter does not create a native creative yet. A buy that names one is refused with `UNSUPPORTED_FEATURE` before anything is written to GAM (see [Creatives GAM refuses before it writes anything](README.md#creatives-gam-refuses-before-it-writes-anything)). Creating one on the booked template is [#2446](https://github.com/prebid/salesagent/issues/2446).
+- **How to set it**: Neither the product form nor the GAM product configuration page has an input for this field. Write it into the product's `implementation_config` JSON (the product row) on every product that accepts native formats.
+
 ## Testing
 
-### Test the configuration UI
+### Test the product form
 
 ```bash
 # Start Docker services
@@ -266,7 +278,7 @@ docker compose up -d
 open http://localhost:8000
 ```
 
-In the Admin UI, open a product, click **Configure GAM Adapter**, and exercise the inventory picker, priority setting, and save-time validation.
+In the Admin UI of a GAM tenant, open the product form. Exercise the inventory selection, the custom targeting, and the checks the form runs when you save.
 
 ### Verify the stored configuration
 
@@ -285,10 +297,11 @@ WHERE implementation_config IS NOT NULL;
 
 Through the Admin UI:
 
-1. Open a product and click **Configure GAM Adapter**.
-2. Verify that the fields are populated.
-3. Make a change and save it.
-4. Reload the page and confirm that the change persists.
+1. On the products page, click **Edit** for the product.
+2. Verify that the form shows the stored inventory and custom targeting.
+3. Change the inventory selection.
+4. Click **Update Product**.
+5. Open the product again and confirm that the change persists.
 
 ### Test media buy creation
 
@@ -299,10 +312,10 @@ For the automated end-to-end stack, see [E2E testing](../../development/e2e-test
 
 ## Troubleshooting
 
-### "GAM configuration validation failed"
+### "Product ... has invalid GAM configuration"
 
-- **Cause**: Required fields are missing from `implementation_config`.
-- **Fix**: Click **Configure GAM Adapter** on the product and complete the required fields.
+- **Cause**: `validate_config()` rejects the product's stored `implementation_config` at media buy creation. The message ends with the reason, for example `Missing required GAM field: priority`.
+- **Fix**: The Admin UI cannot correct these fields on an existing product. The product form has no control for `priority`, `line_item_type`, or `creative_placeholders`, and saving the form keeps their stored values. A product created with the form starts with valid values for all three.
 
 ### Inventory picker not loading
 
@@ -326,9 +339,6 @@ config = service.generate_default_config(
 
 # Validate a config
 is_valid, error_msg = service.validate_config(config)
-
-# Parse GAM config form data
-impl_config = service.parse_form_config(request.form)
 ```
 
 ### Inventory list endpoint
@@ -367,16 +377,9 @@ Response:
 
 ## Best practices
 
-### Priority
-
-- **Emergency or critical**: 1-4 (use sparingly)
-- **Guaranteed**: 4-6
-- **Non-guaranteed**: 8-12
-- **House ads**: 16
-
 ### Inventory targeting
 
-- Always specify ad units or placements rather than relying on the network-root fallback.
+- Specify ad units or placements for every product. The adapter refuses a media buy for a product without them.
 - Use placements for grouped inventory.
 - Use ad units with `include_descendants` for hierarchies.
 - Test targeting in GAM before production.
@@ -385,7 +388,7 @@ Response:
 
 - Match the product's formats exactly.
 - Set `expected_creative_count` to the number of creatives you expect per size.
-- Set `is_native: true` for native formats.
+- Set `is_native: true` for native formats. Such a placeholder is booked with the product's `native_style_id` as its creative template (see [Native style](#native-style-creative-template)).
 
 ### Frequency caps
 

@@ -1,5 +1,6 @@
 import logging
 import uuid
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -10,7 +11,9 @@ from src.adapters.base import (
     AdapterCreateResult,
     AdapterUpdateResult,
     AdServerAdapter,
+    BookedBuy,
     CreativeEngineAdapter,
+    StoredPackage,
 )
 from src.adapters.constants import require_supported_update_action
 from src.adapters.utils.pricing import resolve_package_rate
@@ -22,6 +25,7 @@ from src.core.exceptions import (
 )
 from src.core.schemas import *
 from src.core.security.outbound_http import OperatorEndpoint, OutboundError
+from src.core.traffic_carrier import CreativesByPackage
 from src.core.utils.frequency_cap import suppress_cooldown_minutes
 
 
@@ -195,6 +199,8 @@ class Kevel(AdServerAdapter):
         start_time: datetime,
         end_time: datetime,
         package_pricing_info: dict[str, dict[str, Any]] | None = None,
+        *,
+        creatives_by_package: CreativesByPackage | None = None,
     ) -> AdapterCreateResult:
         """Creates a new Campaign and associated Flights in Kevel."""
         # Log operation
@@ -300,7 +306,7 @@ class Kevel(AdServerAdapter):
         return self._build_create_success(media_buy_id, packages)
 
     def add_creative_assets(
-        self, media_buy_id: str, assets: list[dict[str, Any]], today: datetime
+        self, media_buy_id: str, assets: Sequence[Mapping[str, Any]], today: datetime
     ) -> list[AssetStatus]:
         """Creates new Creatives in Kevel and associates them with Flights."""
         self.log(f"Kevel.add_creative_assets for media buy '{media_buy_id}'")
@@ -396,7 +402,7 @@ class Kevel(AdServerAdapter):
         return CheckMediaBuyStatusResponse(media_buy_id=media_buy_id, status="active")
 
     def get_media_buy_delivery(
-        self, media_buy_id: str, date_range: ReportingPeriod, today: datetime
+        self, media_buy_id: str, date_range: ReportingPeriod, today: datetime, *, booked: BookedBuy | None = None
     ) -> AdapterGetMediaBuyDeliveryResponse:
         """Gets delivery data for a media buy from Kevel reporting."""
         self.log(
@@ -434,8 +440,9 @@ class Kevel(AdServerAdapter):
             totals=DeliveryTotals(
                 impressions=total_impressions,
                 spend=total_revenue,
-                clicks=0,
-                ctr=0.0,
+                # The report reads no click column, so clicks are not reported, not zero.
+                clicks=None,
+                ctr=None,
                 completed_views=0,
                 completion_rate=0.0,
             ),
@@ -450,6 +457,8 @@ class Kevel(AdServerAdapter):
         package_id: str | None,
         budget: int | None,
         today: datetime,
+        *,
+        packages: Sequence[StoredPackage],
     ) -> AdapterUpdateResult:
         """Updates a media buy in Kevel using standardized actions."""
 
