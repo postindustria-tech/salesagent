@@ -3429,19 +3429,118 @@ _TERMINAL_FAILURE_REFUSAL = ("BUDGET_TOO_LOW", "packages[0].budget")
 
 
 def _name_account(ctx: dict, *, sandbox: bool) -> None:
-    """Seed an account with the given sandbox flag and make it the one the update names.
+    """Seed an account with the given sandbox flag, book the buy on it, and name it in the update.
 
     ``_seed_account_for_principal`` seeds the row and the caller's access to it; the
     reference is then written in the dict spelling the update bag uses, into the bag when
     one exists and into ``ctx["account_ref"]`` for a bag built later.
+
+    The Background's buy is moved onto the account too. An update names the account of
+    the buy it changes; a buy of another account is answered MEDIA_BUY_NOT_FOUND, which
+    is not what the sandbox outlines grade.
     """
     from tests.bdd.steps.generic.given_auth import _seed_account_for_principal
 
     _seed_account_for_principal(ctx, sandbox=sandbox)
-    ref = {"account_id": ctx["account_ref"].account_id}
+    account_id = ctx["account_ref"].account_id
+    _book_existing_buy_on(ctx, account_id)
+    ref = {"account_id": account_id}
     ctx["account_ref"] = ref
     if "update_kwargs" in ctx:
         ctx["update_kwargs"]["account"] = ref
+
+
+def _book_existing_buy_on(ctx: dict, account_id: str) -> None:
+    """Make the Background's buy a buy of *account_id*, in the seller's database."""
+    media_buy = _existing_media_buy(ctx)
+    media_buy.account_id = account_id
+    ctx["env"]._commit_factory_data()
+
+
+#: The account kinds the account-scope outlines name -> the account's sandbox flag.
+_ACCOUNT_KINDS: dict[str, bool] = {"production": False, "sandbox": True}
+
+
+def _seed_buyer_account(ctx: dict, account_kind: str, role: str) -> Any:
+    """Seed one account of *account_kind* that the scenario's buyer can reach.
+
+    It has a natural key of its own (brand domain, operator and the sandbox flag), so a
+    request can name it either by ``account_id`` or by that key. *role* keeps two accounts
+    of one scenario apart.
+    """
+    from tests.bdd.steps.generic._account_resolution import ensure_tenant_principal
+    from tests.helpers.account_seeding import seed_account_with_access
+
+    env = ctx["env"]
+    ensure_tenant_principal(ctx, env)
+    account = seed_account_with_access(
+        ctx["tenant"],
+        ctx["principal"],
+        account_id=f"acc_{role}_{account_kind}_{uuid.uuid4().hex[:8]}",
+        brand_domain=f"{role}-brand.example.com",
+        operator=f"{role}-operator.example.com",
+        sandbox=_ACCOUNT_KINDS[account_kind],
+    )
+    env._commit_factory_data()
+    return account
+
+
+def _account_reference(account: Any, reference_form: str) -> dict[str, Any]:
+    """The update's ``account`` member naming *account* in *reference_form* (core/account-ref.json)."""
+    if reference_form == "account_id":
+        return {"account_id": account.account_id}
+    if reference_form == "natural key":
+        return {
+            "brand": {"domain": account.brand.domain},
+            "operator": account.operator,
+            "sandbox": bool(account.sandbox),
+        }
+    raise AssertionError(f"unknown account reference form: {reference_form!r}")
+
+
+def _name_account_in_update(ctx: dict, account: Any, reference_form: str) -> None:
+    ref = _account_reference(account, reference_form)
+    ctx["account_ref"] = ref
+    _ensure_update_defaults(ctx)["account"] = ref
+
+
+@given(parsers.parse("the media buy is booked on a {account_kind} account of the buyer"))
+def given_buy_booked_on_account(ctx: dict, account_kind: str) -> None:
+    """The Background's buy belongs to a new account of *account_kind* that the buyer can reach."""
+    account = _seed_buyer_account(ctx, account_kind, "booked")
+    _book_existing_buy_on(ctx, account.account_id)
+    ctx["buy_account"] = account
+
+
+@given(parsers.parse("the request names another {account_kind} account of the buyer by {reference_form}"))
+def given_request_names_other_account(ctx: dict, account_kind: str, reference_form: str) -> None:
+    """The update names an account the buyer CAN reach, which is not the buy's account."""
+    account = _seed_buyer_account(ctx, account_kind, "other")
+    _name_account_in_update(ctx, account, reference_form)
+
+
+@given(parsers.parse("the request names the media buy's own account by {reference_form}"))
+def given_request_names_buy_account(ctx: dict, reference_form: str) -> None:
+    """The update names the account the buy was booked on."""
+    _name_account_in_update(ctx, ctx["buy_account"], reference_form)
+
+
+@then(parsers.parse('the seller records media buy "{label}" as not paused'))
+def then_buy_recorded_not_paused(ctx: dict, label: str) -> None:
+    """The seller's record of the buy: the refused pause was not written."""
+    from tests.bdd.steps.domain.uc002_invariants import _stored_buy
+
+    stored = _stored_buy(ctx, _resolve_media_buy_id(ctx, label))
+    assert stored.is_paused is False, f"a refused update left the stored buy with is_paused={stored.is_paused!r}"
+
+
+@then(parsers.parse('the seller records media buy "{label}" as paused'))
+def then_buy_recorded_paused(ctx: dict, label: str) -> None:
+    """The seller's record of the buy: the accepted pause was written."""
+    from tests.bdd.steps.domain.uc002_invariants import _stored_buy
+
+    stored = _stored_buy(ctx, _resolve_media_buy_id(ctx, label))
+    assert stored.is_paused is True, f"an accepted pause left the stored buy with is_paused={stored.is_paused!r}"
 
 
 @given("the request's account reference resolves to a sandbox account")

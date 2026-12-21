@@ -1,10 +1,14 @@
+import hashlib
 import logging
 import random
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from src.adapters.test_scenario_parser import ScenarioSpec
 
 # the pinned SDK: BrandManifest removed from CreateMediaBuyRequest; now uses BrandReference (brand field)
 from pydantic import Field
@@ -17,6 +21,8 @@ from src.adapters.base import (
     AdServerAdapter,
     BaseConnectionConfig,
     BaseProductConfig,
+    BookedBuy,
+    BookedPackage,
     TargetingCapabilities,
 )
 from src.adapters.constants import REQUIRED_UPDATE_ACTIONS
@@ -32,6 +38,7 @@ from src.core.errors.details import (
 from src.core.exceptions import (
     AdCPAdapterError,
     AdCPCapabilityNotSupportedError,
+    AdCPConfigurationError,
     AdCPCreativeRejectedError,
     AdCPMediaBuyNotFoundError,
     AdCPMediaBuyRejectedError,
@@ -39,8 +46,10 @@ from src.core.exceptions import (
     AdCPValidationError,
 )
 from src.core.helpers.brand_key import brand_key_parts
+from src.core.helpers.pricing_helpers import impressions_for_budget, unit_price
 from src.core.schemas import (
     AdapterGetMediaBuyDeliveryResponse,
+    AdapterPackageDelivery,
     AffectedPackage,
     AssetStatus,
     CheckMediaBuyStatusResponse,
@@ -56,7 +65,9 @@ from src.core.validation_helpers import package_field_path
 from src.services.ai.config import SellerAIConfig
 
 
-def simulate_breakdowns(impressions: float, spend: float) -> tuple[list[dict], list[dict], list[dict]]:
+def simulate_breakdowns(
+    impressions: float, spend: float, clicks: float | None = None
+) -> tuple[list[dict], list[dict], list[dict]]:
     """Return deterministic geo + device_type + placement splits for mock delivery data.
 
     Weights are distinct and descending so sort/truncation behaviour is
@@ -70,6 +81,7 @@ def simulate_breakdowns(impressions: float, spend: float) -> tuple[list[dict], l
     reporting only what an ad server actually said. ``clicks`` is populated for the same
     reason it was before -- so ``sort_by=clicks`` is a substantive ordering rather than a
     vacuous all-null sort -- but now only for a tenant that chose the mock adapter.
+    Given the package's *clicks*, the placement rows split those, so they sum to the package.
 
     Returns:
         (geo, device_type, placement) — raw dicts ready for AdapterPackageDelivery.
@@ -95,11 +107,106 @@ def simulate_breakdowns(impressions: float, spend: float) -> tuple[list[dict], l
             "placement_id": placement_id,
             "impressions": impressions * weight,
             "spend": spend * weight,
-            "clicks": round(impressions * weight * 0.01, 4),
+            "clicks": clicks * weight if clicks is not None else round(impressions * weight * 0.01, 4),
         }
         for weight, placement_id in ((0.5, "plc_a"), (0.3, "plc_b"), (0.2, "plc_c"))
     ]
     return geo, device_type, placement
+
+
+#: The CPM a simulated package delivers impressions at when its price is not per impression
+#: or per click (flat rate, CPCV, CPV, CPP) or it stores no usable terms. Its spend still
+#: follows its budget over the flight; only the impression count needs a price to come from.
+NOMINAL_SIMULATION_CPM = 10.0
+
+#: Canonical statuses (``resolve_canonical_status``) of a buy that delivers up to now.
+_DELIVERING_STATUSES = frozenset({"active", "completed"})
+#: Canonical statuses of a buy that delivered until it was stopped. The store keeps no stop
+#: instant, so delivery is held at the row's last change (``BookedBuy.last_changed_at``).
+_STOPPED_STATUSES = frozenset({"paused", "canceled"})
+
+
+def _stable_fraction(*parts: str) -> float:
+    """A number in [0, 1) fixed by *parts*: the same buy and package always get the same one."""
+    digest = hashlib.sha256(":".join(parts).encode()).digest()
+    return int.from_bytes(digest[:8], "big") / 2**64
+
+
+def _simulation_price(pricing_info: Mapping[str, Any] | None) -> tuple[str, float | None]:
+    """The package's pricing model and unit price, or no price when its terms state none.
+
+    ``unit_price`` refuses incomplete terms. The delivery report refuses the same package
+    itself (``_package_pricing``), so the simulation only needs not to fail first.
+    """
+    if not pricing_info:
+        return "", None
+    model = str(pricing_info.get("pricing_model") or "").lower()
+    try:
+        return model, unit_price(pricing_info)
+    except (KeyError, AdCPConfigurationError, AdCPValidationError):
+        return model, None
+
+
+def simulate_package_delivery(
+    media_buy_id: str,
+    package: BookedPackage,
+    *,
+    flight: tuple[datetime, datetime],
+    since: datetime,
+    until: datetime,
+    progress: Callable[[datetime], float] | None = None,
+) -> AdapterPackageDelivery:
+    """What a stored package delivered in ``[since, until)``, simulated as an ad server would report it.
+
+    A pure function of the package, its flight and the window. Cumulative delivery at an
+    instant is the package budget times a delivery ratio times the flight's progress at that
+    instant (linear over the flight unless *progress* is given), so it is zero before the
+    flight, never falls, and ends at the ratio of the budget, which is below 1. The window
+    reports the cumulative figure at *until* minus the one at *since*, so a past window
+    reports what that window delivered and adjacent windows add up.
+
+    Spend follows the package price: CPM (and vCPM, simulated as if every impression were
+    viewable) buys ``spend / rate * 1000`` impressions; CPC buys ``spend / rate`` clicks.
+    Any other model spends its budget over time and delivers impressions at
+    ``NOMINAL_SIMULATION_CPM``. Clicks are a share of impressions between 0.08% and 0.25%.
+    The delivery ratio (0.95 to 0.99) and the click share are fixed per buy and package by
+    a hash of their ids, so buys differ a little and one buy always reads the same.
+    """
+    start, end = flight
+
+    def linear(at: datetime) -> float:
+        if at >= end:
+            return 1.0
+        if at <= start:
+            return 0.0
+        return (at - start) / (end - start)
+
+    flight_progress = progress or linear
+    budget = package.budget or 0.0
+    delivery_ratio = 0.95 + 0.04 * _stable_fraction(media_buy_id, package.package_id, "delivery")
+    click_share = 0.0008 + 0.0017 * _stable_fraction(media_buy_id, package.package_id, "ctr")
+    model, price = _simulation_price(package.pricing_info)
+
+    def delivered_by(at: datetime) -> tuple[int, float, int]:
+        target_spend = budget * delivery_ratio * flight_progress(at)
+        if model == "cpc" and price:
+            clicks = int(target_spend / price)
+            return int(clicks / click_share), clicks * price, clicks
+        if model in ("cpm", "vcpm") and price:
+            impressions = impressions_for_budget(target_spend, price)
+            return impressions, impressions * price / 1000, int(impressions * click_share)
+        impressions = impressions_for_budget(target_spend, NOMINAL_SIMULATION_CPM)
+        return impressions, target_spend, int(impressions * click_share)
+
+    if until <= since:
+        return AdapterPackageDelivery(package_id=package.package_id, impressions=0, spend=0.0, clicks=0)
+    before, after = delivered_by(since), delivered_by(until)
+    return AdapterPackageDelivery(
+        package_id=package.package_id,
+        impressions=after[0] - before[0],
+        spend=round(after[1] - before[1], 2),
+        clicks=after[2] - before[2],
+    )
 
 
 class MockConnectionConfig(BaseConnectionConfig):
@@ -1231,9 +1338,22 @@ class MockAdServer(AdServerAdapter):
             return AdapterGetMediaBuyDeliveryResponse.model_validate(row.response_payload)
 
     def get_media_buy_delivery(
-        self, media_buy_id: str, date_range: ReportingPeriod, today: datetime
+        self, media_buy_id: str, date_range: ReportingPeriod, today: datetime, *, booked: BookedBuy | None = None
     ) -> AdapterGetMediaBuyDeliveryResponse:
-        """Simulates getting delivery data for a media buy with testing hooks support."""
+        """Simulated delivery of the stored buy *booked* over *date_range*, read at *today*.
+
+        The figures are a function of the buy as the seller stored it -- flight, package
+        budgets and prices, status -- and of the time asked about (``simulate_package_delivery``),
+        so they survive a restart and agree between processes. The in-memory ``_media_buys``
+        record a create in THIS process left is read only for its test scenario (outage,
+        ``delivery_profile``, ``delivery_percentage``), which is stored nowhere else.
+
+        The window reported is ``[date_range.start, min(date_range.end, today))``, with
+        *today* taken to the whole hour, and cut short where the buy stopped serving: a buy
+        not yet serving (pending, rejected, failed) has delivered nothing, and a paused or
+        canceled one is held at its last change. Without *booked* there is no buy to
+        simulate and nothing is reported.
+        """
         self.log(
             f"[bold]MockAdServer.get_media_buy_delivery[/bold] for principal '{self.principal.name}' and media buy '{media_buy_id}'",
         )
@@ -1247,138 +1367,72 @@ class MockAdServer(AdServerAdapter):
         if seeded is not None:
             return seeded
 
-        self.log(f"Retrieving delivery data for campaign {media_buy_id}")
+        from src.adapters.test_scenario_parser import ScenarioSpec
 
-        # Get the media buy details
-        if media_buy_id in self._media_buys:
-            buy = self._media_buys[media_buy_id]
-            total_budget = buy["total_budget"]
-            start_time = buy["start_time"]
-            end_time = buy["end_time"]
+        record = self._media_buys.get(media_buy_id) or {}
+        test_scenario = ScenarioSpec(**record["test_scenario"]) if record.get("test_scenario") else None
+        if test_scenario and test_scenario.simulate_outage:
+            self.log("🚨 Test Scenario: Simulating platform outage")
+            # Mock-harness state, not something a buyer can act on: no field on the envelope.
+            raise AdCPServiceUnavailableError()
 
-            # Load test scenario if present (stored as dict from creation)
-            from src.adapters.test_scenario_parser import ScenarioSpec
+        by_package: list[AdapterPackageDelivery] = []
+        if booked is not None:
+            flight = (booked.flight_start, booked.flight_end)
+            since = date_range.start
+            # The simulated ad server reports whole hours, as GAM's reports do, so two reads in
+            # the same hour of an open window give the same figures.
+            until = min(date_range.end, today.replace(minute=0, second=0, microsecond=0))
+            if booked.status in _STOPPED_STATUSES and booked.last_changed_at is not None:
+                until = min(until, booked.last_changed_at)
+            elif booked.status not in _DELIVERING_STATUSES and booked.status not in _STOPPED_STATUSES:
+                until = since
+            progress = self._scenario_progress(test_scenario, flight)
+            for package in booked.packages:
+                delivered = simulate_package_delivery(
+                    media_buy_id, package, flight=flight, since=since, until=until, progress=progress
+                )
+                delivered.by_geo, delivered.by_device_type, delivered.by_placement = simulate_breakdowns(
+                    float(delivered.impressions), delivered.spend, float(delivered.clicks or 0)
+                )
+                by_package.append(delivered)
 
-            test_scenario_data = buy.get("test_scenario")
-            test_scenario = None
-            if test_scenario_data:
-                # Reconstruct ScenarioSpec from stored dict
-                test_scenario = ScenarioSpec(**test_scenario_data)
-
-            # Ensure consistent timezone handling for arithmetic operations
-            # Convert today to match timezone of stored dates or vice versa
-            if start_time.tzinfo and not today.tzinfo:
-                today = today.replace(tzinfo=UTC)
-            elif not start_time.tzinfo and today.tzinfo:
-                start_time = start_time.replace(tzinfo=UTC)
-                end_time = end_time.replace(tzinfo=UTC)
-
-            # Calculate campaign progress
-            campaign_duration = (end_time - start_time).total_seconds() / 86400  # days
-            elapsed_duration = (today - start_time).total_seconds() / 86400  # days
-            current_day = int(elapsed_duration) + 1  # Day 1, 2, 3, etc.
-
-            # Check for test scenario outage simulation
-            if test_scenario and test_scenario.simulate_outage:
-                self.log(f"🚨 Test Scenario: Simulating platform outage on day {current_day}")
-                # The simulated day is in the log line above. It is mock-harness state,
-                # not something a buyer can act on, and nothing reads it off the
-                # envelope -- so it does not earn a field on the shared adapter shape.
-                raise AdCPServiceUnavailableError()
-
-            if elapsed_duration <= 0:
-                # Campaign hasn't started
-                impressions = 0
-                spend = 0.0
-            elif elapsed_duration >= campaign_duration:
-                # Campaign completed - deliver full budget with some variance
-                spend = total_budget * random.uniform(0.95, 1.05)
-                impressions = int(spend / 0.01)  # $10 CPM
-            else:
-                # Campaign in progress - calculate based on pacing
-                progress_ratio = elapsed_duration / campaign_duration
-                daily_budget = total_budget / campaign_duration
-
-                # Apply AI test scenario delivery profile if present
-                if test_scenario and test_scenario.delivery_profile:
-                    delivery_progress = self._calculate_delivery_progress(
-                        test_scenario.delivery_profile, current_day, int(campaign_duration)
-                    )
-                    self.log(
-                        f"📋 Test scenario delivery profile '{test_scenario.delivery_profile}': "
-                        f"{delivery_progress * 100:.1f}% complete on day {current_day}"
-                    )
-                    spend = total_budget * delivery_progress
-                    impressions = int(spend / 0.01)  # $10 CPM
-                    # Skip normal pacing logic
-                elif test_scenario and test_scenario.delivery_percentage is not None:
-                    # Override with specific percentage
-                    delivery_progress = test_scenario.delivery_percentage / 100.0
-                    self.log(f"📋 Test scenario delivery override: {test_scenario.delivery_percentage}% complete")
-                    spend = total_budget * delivery_progress
-                    impressions = int(spend / 0.01)  # $10 CPM
-                else:
-                    # Normal pacing: daily variance, capped at the total budget
-                    daily_variance = random.uniform(0.8, 1.2)
-                    spend = min(daily_budget * elapsed_duration * daily_variance, total_budget)
-                    impressions = int(spend / 0.01)  # $10 CPM
-        else:
-            # Fallback for missing media buy
-            impressions = random.randint(8000, 12000)
-            spend = impressions * 0.01  # $10 CPM
-
-        self.log(f"✓ Retrieved delivery data: {impressions:,} impressions, ${spend:,.2f} spend")
-
-        # Build per-package breakdown if packages are available
-        from src.core.schemas import AdapterPackageDelivery
-
-        by_package = []
-        if media_buy_id in self._media_buys:
-            buy = self._media_buys[media_buy_id]
-            packages = buy.get("packages", [])
-
-            if packages:
-                # Calculate per-package metrics by dividing total spend/impressions proportionally
-                # Use package budget as weight for distribution
-                total_package_budget = sum(float(pkg.budget or 0) for pkg in packages)
-
-                for pkg in packages:
-                    package_id = pkg.package_id or "unknown"
-                    package_budget = float(pkg.budget or 0)
-
-                    if total_package_budget > 0:
-                        # Distribute spend/impressions proportionally based on package budget
-                        package_spend = spend * (package_budget / total_package_budget)
-                        package_impressions = int(impressions * (package_budget / total_package_budget))
-                    else:
-                        # Equal distribution if no budget info
-                        package_spend = spend / len(packages) if packages else spend
-                        package_impressions = int(impressions / len(packages) if packages else impressions)
-
-                    simulated_geo, simulated_device_type, simulated_placement = simulate_breakdowns(
-                        float(package_impressions), float(package_spend)
-                    )
-
-                    by_package.append(
-                        AdapterPackageDelivery(
-                            package_id=package_id,
-                            impressions=package_impressions,
-                            spend=package_spend,
-                            by_geo=simulated_geo,
-                            by_device_type=simulated_device_type,
-                            by_placement=simulated_placement,
-                        )
-                    )
+        impressions = sum(package.impressions for package in by_package)
+        spend = round(sum(package.spend for package in by_package), 2)
+        clicks = sum(package.clicks or 0 for package in by_package)
+        self.log(f"✓ Simulated delivery: {impressions:,} impressions, ${spend:,.2f} spend, {clicks:,} clicks")
 
         return AdapterGetMediaBuyDeliveryResponse(
             media_buy_id=media_buy_id,
             reporting_period=date_range,
-            totals=DeliveryTotals(
-                impressions=impressions, spend=spend, clicks=100, ctr=0.0, completed_views=5000, completion_rate=0.0
-            ),
+            totals=DeliveryTotals(impressions=impressions, spend=spend, clicks=clicks),
             by_package=by_package,
             currency="USD",
         )
+
+    def _scenario_progress(
+        self, test_scenario: "ScenarioSpec | None", flight: tuple[datetime, datetime]
+    ) -> Callable[[datetime], float] | None:
+        """The flight progress a test scenario dictates, or None for linear pacing."""
+        if test_scenario is None:
+            return None
+        start, end = flight
+        duration_days = max(int((end - start).total_seconds() / 86400), 1)
+        profile, percentage = test_scenario.delivery_profile, test_scenario.delivery_percentage
+        if not profile and percentage is None:
+            return None
+
+        def progress(at: datetime) -> float:
+            if at <= start:
+                return 0.0
+            if at >= end:
+                return 1.0
+            if profile:
+                current_day = int((at - start).total_seconds() / 86400) + 1
+                return self._calculate_delivery_progress(profile, current_day, duration_days)
+            return (percentage or 0.0) / 100.0
+
+        return progress
 
     def get_packages_snapshot(
         self, package_refs: list[tuple[str, str, str | None]]

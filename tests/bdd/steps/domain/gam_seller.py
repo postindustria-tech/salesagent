@@ -421,6 +421,19 @@ def given_gam_reported_so_far(ctx: dict, impressions: int, spend: float, adverti
 
 @given(
     parsers.parse(
+        "the seller reports delivery from Google Ad Manager, which has reported {impressions:d} impressions, "
+        '{spend:g} spend and {clicks:d} clicks so far for the buyer\'s advertiser "{advertiser_id}"'
+    )
+)
+def given_gam_reported_clicks_so_far(
+    ctx: dict, impressions: int, spend: float, clicks: int, advertiser_id: str
+) -> None:
+    """GAM's report for the buyer's advertiser holds the figures it has so far, clicks included."""
+    ctx["env"].report_through_gam(advertiser_id=advertiser_id, impressions=impressions, spend=spend, clicks=clicks)
+
+
+@given(
+    parsers.parse(
         'another buyer of the seller holds an approved 300x250 image creative "{creative_id}" showing "{url}"'
     )
 )
