@@ -3,10 +3,13 @@
 import json
 import logging
 
-from flask import Blueprint, flash, jsonify, redirect, render_template, request, session, url_for
+from flask import Blueprint, flash, jsonify, redirect, render_template, session, url_for
 from sqlalchemy import select
 
+from src.admin.form_validation import json_object_body
 from src.admin.utils import (
+    StepNotAwaitingApproval,
+    approval_refusal,
     approve_media_buy_through_writer,
     approve_media_buy_update_through_writer,
     flash_media_buy_created,
@@ -14,13 +17,15 @@ from src.admin.utils import (
     require_tenant_access,
 )
 from src.admin.utils.audit_decorator import log_admin_action
-from src.admin.utils.helpers import SANDBOX_BUY_APPROVED
+from src.admin.utils.helpers import SANDBOX_BUY_APPROVED, json_failure
 from src.core.database.database_session import get_db_session
 from src.core.database.models import Context
 from src.core.database.repositories import MediaBuyRepository
 from src.core.database.repositories.principal import PrincipalRepository
+from src.core.database.repositories.uow import MediaBuyUoW, WorkflowUoW
 from src.core.database.repositories.workflow import AWAITING_APPROVAL_STATUSES, WorkflowRepository
 from src.core.tools.media_buy_create import ApprovalOutcome
+from src.core.webhooks.write_only import scrub_webhook_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +84,6 @@ def list_workflows(tenant_id, **kwargs):
                     "principal_name": principal.name if principal else "Unknown",
                     "assigned_to": step.assigned_to,
                     "error_message": step.error_message,
-                    "request_data": step.request_data,
                 }
             )
 
@@ -136,11 +140,9 @@ def review_workflow_step(tenant_id, workflow_id, step_id):
         if context and context.principal_id:
             principal = PrincipalRepository(db, tenant_id).get(context.principal_id)
 
-        # Parse request data
-        request_data = step.request_data if step.request_data else {}
-
-        # Format the data for display
-        formatted_request = json.dumps(request_data, indent=2)
+        # The stored documents keep the buyer's webhook secrets, because delivery reads
+        # them back from the step; the page shows copies without them (GHSA-2968-2px9-6rjm).
+        formatted_request = json.dumps(scrub_webhook_secrets(step.request_data or {}), indent=2)
 
         return render_template(
             "workflow_review.html",
@@ -148,8 +150,8 @@ def review_workflow_step(tenant_id, workflow_id, step_id):
             workflow_id=workflow_id,
             step=step,
             principal=principal,
-            request_data=request_data,
             formatted_request=formatted_request,
+            response_data=scrub_webhook_secrets(step.response_data),
         )
 
 
@@ -161,7 +163,7 @@ def _approve_media_buy_update_step(step_id: str, tenant_id: str, *, approved_by:
     """
     refusal = approve_media_buy_update_through_writer(step_id, tenant_id, approved_by=approved_by)
     if refusal is not None:
-        return jsonify({"success": False, "error": refusal.message}), refusal.status_code
+        return json_failure(refusal.message, refusal.status_code)
     return jsonify({"success": True}), 200
 
 
@@ -170,86 +172,76 @@ def _approve_media_buy_update_step(step_id: str, tenant_id: str, *, approved_by:
 @log_admin_action("approve_workflow_step")
 def approve_workflow_step(tenant_id, workflow_id, step_id):
     """Approve a workflow step."""
-    try:
-        with get_db_session() as db:
-            # Get and update the workflow step via repository (tenant-scoped)
-            workflow_repo = WorkflowRepository(db, tenant_id)
+    user_info = session.get("user", {})
+    user_email = user_info.get("email", "system") if isinstance(user_info, dict) else str(user_info)
 
-            user_info = session.get("user", {})
-            user_email = user_info.get("email", "system") if isinstance(user_info, dict) else str(user_info)
+    # The step's approval commits when this unit closes, before the media buy's approval opens a
+    # unit of its own: opened inside this one, it would run on this unit's session and close it.
+    with WorkflowUoW(tenant_id) as uow:
+        assert uow.workflows is not None
+        step = uow.workflows.require(uow.workflows.get_step_by_id, step_id)
 
-            step = workflow_repo.get_step_by_id(step_id)
+        # The step decides what its approval applies, before the buy's status is read:
+        # an update's step applies the update, also on a buy that awaits its own approval.
+        # Its writer claims the step itself, in units of its own, so it runs after this one.
+        applies_update = step.tool_name == "update_media_buy"
 
-            if not step:
-                return jsonify({"error": "Workflow step not found"}), 404
-
-            # The step decides what its approval applies, before the buy's status is read:
-            # an update's step applies the update, also on a buy that awaits its own approval.
-            if step.tool_name == "update_media_buy":
-                return _approve_media_buy_update_step(step_id, tenant_id, approved_by=user_email)
-
+        media_buy_id = None
+        media_buy_status = None
+        is_sandbox = False
+        if not applies_update:
             # An approval is used once: a step that ended, or that another request already
             # approved, is not moved back to ``approved``.
-            if not workflow_repo.claim_for_decision(step_id, "approved"):
-                return jsonify({"success": False, "error": "Workflow step is not awaiting approval"}), 409
-
-            db.commit()
+            if not uow.workflows.claim_for_decision(step_id, "approved"):
+                raise StepNotAwaitingApproval(f"approve: workflow step {step_id}")
 
             # Check if this is a media buy creation workflow step
-            mappings = workflow_repo.get_mappings_for_step(step_id)
-            mapping = next((m for m in mappings if m.object_type == "media_buy"), None)
-
-            logger.info(
-                f"[APPROVAL] Checking for ObjectWorkflowMapping: step_id={step_id}, found={mapping is not None}"
+            media_buy_id = next(
+                (m.object_id for m in uow.workflows.get_mappings_for_step(step_id) if m.object_type == "media_buy"),
+                None,
             )
-            if mapping:
-                logger.info(
-                    f"[APPROVAL] Found mapping: object_type={mapping.object_type}, object_id={mapping.object_id}"
-                )
+            if media_buy_id:
+                media_buys = uow.join(MediaBuyUoW).media_buys
+                assert media_buys is not None
+                media_buy = media_buys.get_by_id(media_buy_id)
+                media_buy_status = media_buy.status if media_buy else None
+                # Read before the writer runs, as the other reads of this route are.
+                is_sandbox = media_buy_id in media_buys.sandbox_media_buy_ids([media_buy_id])
 
-            if mapping:
-                media_buy_id = mapping.object_id
-                logger.info(f"[APPROVAL] Workflow step {step_id} approved for media buy {media_buy_id}")
+    if applies_update:
+        return _approve_media_buy_update_step(step_id, tenant_id, approved_by=user_email)
 
-                # Get the media buy
-                media_buy_repo = MediaBuyRepository(db, tenant_id)
-                media_buy = media_buy_repo.get_by_id(media_buy_id)
+    logger.info(f"[APPROVAL] Checking for ObjectWorkflowMapping: step_id={step_id}, found={media_buy_id is not None}")
 
-                logger.info(
-                    f"[APPROVAL] Media buy lookup: found={media_buy is not None}, status={media_buy.status if media_buy else 'N/A'}"
-                )
+    if media_buy_id:
+        logger.info(f"[APPROVAL] Workflow step {step_id} approved for media buy {media_buy_id}")
+        logger.info(f"[APPROVAL] Media buy lookup: status={media_buy_status or 'N/A'}")
 
-                if media_buy and media_buy.status == "pending_approval":
-                    # Read before the writer runs, as the other reads of this route are.
-                    is_sandbox = media_buy_id in media_buy_repo.sandbox_media_buy_ids([media_buy_id])
-                    approval = approve_media_buy_through_writer(media_buy_id, tenant_id, approved_by=user_email)
+        if media_buy_status == "pending_approval":
+            approval = approve_media_buy_through_writer(media_buy_id, tenant_id, approved_by=user_email)
 
-                    if approval.outcome is ApprovalOutcome.HELD_PENDING_CREATIVES:
-                        return jsonify({"success": True}), 200
+            if approval.outcome is ApprovalOutcome.HELD_PENDING_CREATIVES:
+                return jsonify({"success": True}), 200
 
-                    if not approval.ok:
-                        return jsonify({"success": False, "error": approval.error_msg}), 500
+            if not approval.ok and approval.error is not None:
+                # A failed approval always carries its error (ApprovalResult.failed); the check
+                # narrows the type. The typed error decides the refusal's class and status, and
+                # its lines are the refusal's details; the admin error handler writes the answer.
+                # Its cause stays in internal_detail.
+                raise approval_refusal(media_buy_id, approval.error)
 
-                    logger.info(f"[APPROVAL] Media buy {media_buy_id} successfully created in adapter")
-                    flash_media_buy_created(
-                        approval,
-                        SANDBOX_BUY_APPROVED
-                        if is_sandbox
-                        else "Workflow step approved and media buy created successfully",
-                    )
-                else:
-                    logger.warning(
-                        f"[APPROVAL] Media buy not executed: media_buy={media_buy is not None}, status={media_buy.status if media_buy else 'N/A'}"
-                    )
-                    flash("Workflow step approved successfully", "success")
-            else:
-                flash("Workflow step approved successfully", "success")
+            logger.info(f"[APPROVAL] Media buy {media_buy_id} successfully created in adapter")
+            flash_media_buy_created(
+                approval,
+                SANDBOX_BUY_APPROVED if is_sandbox else "Workflow step approved and media buy created successfully",
+            )
+        else:
+            logger.warning(f"[APPROVAL] Media buy not executed: status={media_buy_status or 'N/A'}")
+            flash("Workflow step approved successfully", "success")
+    else:
+        flash("Workflow step approved successfully", "success")
 
-            return jsonify({"success": True}), 200
-
-    except Exception as e:
-        logger.error(f"Error approving workflow step {step_id}: {e}", exc_info=True)
-        return jsonify({"error": "Internal server error"}), 500
+    return jsonify({"success": True}), 200
 
 
 @workflows_bp.route("/<tenant_id>/workflows/<workflow_id>/steps/<step_id>/reject", methods=["POST"])
@@ -257,30 +249,24 @@ def approve_workflow_step(tenant_id, workflow_id, step_id):
 @log_admin_action("reject_workflow_step")
 def reject_workflow_step(tenant_id, workflow_id, step_id):
     """Reject a workflow step with a reason."""
-    try:
-        data = request.get_json() or {}
-        reason = data.get("reason", "No reason provided")
+    data = json_object_body()
+    reason = data.get("reason", "No reason provided")
 
-        with get_db_session() as db:
-            # Get and update the workflow step via repository (tenant-scoped)
-            workflow_repo = WorkflowRepository(db, tenant_id)
+    with get_db_session() as db:
+        # Get and update the workflow step via repository (tenant-scoped)
+        workflow_repo = WorkflowRepository(db, tenant_id)
 
-            user_info = session.get("user", {})
-            user_email = user_info.get("email", "system") if isinstance(user_info, dict) else str(user_info)
+        user_info = session.get("user", {})
+        user_email = user_info.get("email", "system") if isinstance(user_info, dict) else str(user_info)
 
-            if not workflow_repo.get_step_by_id(step_id):
-                return jsonify({"error": "Workflow step not found"}), 404
+        workflow_repo.require(workflow_repo.get_step_by_id, step_id)
 
-            # A decision is taken once: a step that ended, or whose approval is being
-            # applied, is not moved to ``rejected``.
-            if not reject_workflow_step_once(workflow_repo, step_id, rejected_by=user_email, reason=reason):
-                return jsonify({"success": False, "error": "Workflow step is not awaiting approval"}), 409
+        # A decision is taken once: a step that ended, or whose approval is being
+        # applied, is not moved to ``rejected``.
+        if not reject_workflow_step_once(workflow_repo, step_id, rejected_by=user_email, reason=reason):
+            raise StepNotAwaitingApproval(f"reject: workflow step {step_id}")
 
-            db.commit()
+        db.commit()
 
-            flash("Workflow step rejected", "info")
-            return jsonify({"success": True}), 200
-
-    except Exception as e:
-        logger.error(f"Error rejecting workflow step {step_id}: {e}", exc_info=True)
-        return jsonify({"error": "Internal server error"}), 500
+        flash("Workflow step rejected", "info")
+        return jsonify({"success": True}), 200

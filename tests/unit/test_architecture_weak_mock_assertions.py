@@ -30,7 +30,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.unit._architecture_helpers import assert_violations_match_allowlist, iter_call_expressions
+from tests.unit._architecture_helpers import assert_violations_match_allowlist, iter_call_expressions, rel
 
 ROOT = Path(__file__).resolve().parents[2]
 SCAN_DIRS = (ROOT / "tests",)
@@ -38,7 +38,7 @@ SCAN_DIRS = (ROOT / "tests",)
 # Pre-existing violations: (file_path, function_name)
 # These existed before the guard was introduced. Allowlist shrinks as tests
 # are upgraded to assert_called_once_with().
-# FIXME(#1370): each entry below should be upgraded to assert_called_once_with()
+# FIXME(#1120): each entry below should be upgraded to assert_called_once_with()
 WEAK_ASSERTION_ALLOWLIST: set[tuple[str, str]] = {
     ("tests/unit/test_creative_repository.py", "test_creates_and_flushes"),
     ("tests/unit/test_creative_repository.py", "test_creates_assignment"),
@@ -48,7 +48,7 @@ WEAK_ASSERTION_ALLOWLIST: set[tuple[str, str]] = {
     ("tests/unit/test_gam_service_account_auth.py", "test_service_account_credentials_creation"),
     ("tests/unit/test_get_media_buys.py", "test_snapshot_requested_calls_adapter"),
     ("tests/unit/test_pr1071_review_fixes.py", "test_audit_log_records_has_brand_not_has_brand_manifest"),
-    # FIXME(#1370): pre-existing split assertions outside tests/unit/ (surfaced by SCAN_DIRS widen)
+    # FIXME(#1120): pre-existing split assertions outside tests/unit/ (surfaced by SCAN_DIRS widen)
     ("tests/integration/test_creative_async_lifecycle_obligations.py", "test_async_input_required_response"),
     ("tests/integration/test_delivery_webhooks_force.py", "test_trigger_report_for_media_buy_public_method"),
 }
@@ -63,7 +63,7 @@ def _find_split_assertions(file_path: str) -> list[tuple[str, str, int]]:
     if not source_path.exists():
         return []
 
-    tree = ast.parse(source_path.read_text())
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
     violations = []
 
     for node in ast.walk(tree):
@@ -121,8 +121,8 @@ def _collect_split_assertion_violations() -> set[tuple[str, str]]:
     found: set[tuple[str, str]] = set()
     for scan_dir in SCAN_DIRS:
         for test_file in sorted(scan_dir.rglob("*.py")):
-            rel = str(test_file.relative_to(ROOT))
-            for f, fn, _line in _find_split_assertions(rel):
+            rel_path = rel(test_file, ROOT)
+            for f, fn, _line in _find_split_assertions(rel_path):
                 found.add((f, fn))
     return found
 
@@ -133,8 +133,8 @@ def _collect_bare_assertion_violations() -> set[tuple[str, str]]:
         for test_file in sorted(scan_dir.rglob("*.py")):
             if "test_architecture_" in test_file.name:
                 continue
-            rel = str(test_file.relative_to(ROOT))
-            for f, fn, _line in _find_bare_assertions(rel):
+            rel_path = rel(test_file, ROOT)
+            for f, fn, _line in _find_bare_assertions(rel_path):
                 found.add((f, fn))
     return found
 
@@ -176,7 +176,7 @@ class TestNoWeakMockAssertions:
 # Pre-existing violations: bare assert_called_once() with no call_args check at all.
 # These tests verify call count but not arguments — should be upgraded to
 # assert_called_once_with() or explicitly kept if only call count matters.
-# FIXME(#1370): each entry below should be reviewed and upgraded
+# FIXME(#1120): each entry below should be reviewed and upgraded
 BARE_ASSERTION_ALLOWLIST: set[tuple[str, str]] = {
     ("tests/unit/test_auth_setup_mode.py", "test_disable_setup_mode_succeeds_when_sso_enabled"),
     ("tests/unit/test_creative_repository.py", "test_flushes_session"),
@@ -184,12 +184,11 @@ BARE_ASSERTION_ALLOWLIST: set[tuple[str, str]] = {
     ("tests/unit/test_creative_repository.py", "test_returns_matching_assignments"),
     ("tests/unit/test_creative_repository.py", "test_returns_matching_creative"),
     ("tests/unit/test_dashboard_service.py", "test_get_tenant_caches_result"),
-    ("tests/unit/test_gam_update_media_buy.py", "test_update_package_budget_persists_to_database"),
     ("tests/unit/test_incremental_sync_stale_marking.py", "test_full_sync_should_call_mark_stale"),
     ("tests/unit/test_naming_agent.py", "test_generates_name_successfully"),
     ("tests/unit/test_serialization_at_the_persistence_edge.py", "test_create_from_request_adds_to_session"),
     ("tests/unit/test_review_agent.py", "test_returns_approval"),
-    # FIXME(#1370): pre-existing bare assertions outside tests/unit/ (surfaced by SCAN_DIRS widen)
+    # FIXME(#1120): pre-existing bare assertions outside tests/unit/ (surfaced by SCAN_DIRS widen)
     ("tests/integration/test_delivery_poll_behavioral.py", "test_adapter_failure_writes_audit_log"),
     ("tests/integration/test_gam_tenant_setup.py", "test_admin_ui_network_detection_endpoint"),
 }
@@ -206,7 +205,7 @@ def _find_bare_assertions(file_path: str) -> list[tuple[str, str, int]]:
     if not source_path.exists():
         return []
 
-    tree = ast.parse(source_path.read_text())
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
     violations = []
 
     for node in ast.walk(tree):

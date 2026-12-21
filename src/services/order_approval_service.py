@@ -17,11 +17,13 @@ from sqlalchemy import select
 
 from src.core.database.database_session import get_db_session
 from src.core.database.models import SyncJob
+from src.core.operator_errors import GAMNotConnected, safe_error_message
 from src.core.security.webhook_egress import deliver_webhook
 from src.core.signing.outbound import delivery_signer_for_tenant
 from src.core.thread_registry import ThreadRegistry
 from src.core.webhook_validator import webhook_url_for_log
 from src.core.webhooks.delivery import WebhookDeliveryOutcome
+from src.services.sync_jobs import record_sync_failure
 
 logger = logging.getLogger(__name__)
 
@@ -123,15 +125,14 @@ def start_order_approval_background(
                 raise ValueError(f"Approval already running for order {order_id}: {approval.sync_id}")
 
         # Create new approval job
-        approval_id = f"approval_{order_id}_{int(datetime.now(UTC).timestamp())}"
+        from src.core.database.repositories.sync_job import SyncJobRepository
 
-        approval_job = SyncJob(
-            sync_id=approval_id,
-            tenant_id=tenant_id,
+        approval_id = f"approval_{order_id}_{int(datetime.now(UTC).timestamp())}"
+        SyncJobRepository(db, tenant_id).create(
+            approval_id,
+            "order_approval",
             adapter_type="google_ad_manager",
-            sync_type="order_approval",
             status="running",
-            started_at=datetime.now(UTC),
             triggered_by="order_creation",
             triggered_by_id=media_buy_id,
             progress={
@@ -144,7 +145,6 @@ def start_order_approval_background(
                 "phase": "Starting approval polling",
             },
         )
-        db.add(approval_job)
         db.commit()
 
     # Reserve the stop signal BEFORE starting the thread, so a cancel racing the
@@ -203,27 +203,22 @@ def _run_approval_thread(
         logger.info(f"[{approval_id}] Starting order approval polling for order {order_id}")
 
         # Import here to avoid circular dependencies
+        from src.adapters.gam.client import GAMClientManager
         from src.adapters.gam.managers.orders import GAMOrdersManager
 
         # Get adapter config via repository
         with get_db_session() as db:
             from src.core.database.repositories.adapter_config import AdapterConfigRepository
 
-            adapter_repo = AdapterConfigRepository(db, tenant_id)
-            adapter_config = adapter_repo.find_by_tenant()
-
-            if not adapter_config or not adapter_config.gam_network_code:
+            try:
+                adapter_config = AdapterConfigRepository(db, tenant_id).require_gam_config()
+            except GAMNotConnected:
                 _mark_approval_failed(
-                    approval_id, "GAM not configured for tenant", webhook_url, tenant_id, principal_id, media_buy_id
+                    approval_id, GAMNotConnected.MESSAGE, webhook_url, tenant_id, principal_id, media_buy_id
                 )
                 return
+            client_manager = GAMClientManager.for_adapter_config(adapter_config)
 
-            gam_config = adapter_repo.get_gam_config(adapter_config)
-
-        # Create GAM client
-        from src.adapters.gam.client import GAMClientManager
-
-        client_manager = GAMClientManager(gam_config, adapter_config.gam_network_code)
         orders_manager = GAMOrdersManager(client_manager)
 
         # Poll GAM approval endpoint
@@ -282,6 +277,8 @@ def _run_approval_thread(
                     return
 
             except Exception as e:
+                # The text is read to classify the failure only: the stored message and the
+                # buyer's webhook carry fixed text and a log reference, never GAM's text.
                 error_str = str(e)
 
                 # Check for non-retryable errors
@@ -289,7 +286,7 @@ def _run_approval_thread(
                     # Non-retryable error
                     _mark_approval_failed(
                         approval_id,
-                        f"Non-retryable error: {error_str}",
+                        safe_error_message(e, "Order approval failed with a non-retryable error"),
                         webhook_url,
                         tenant_id,
                         principal_id,
@@ -305,7 +302,7 @@ def _run_approval_thread(
                     # Max attempts reached
                     _mark_approval_failed(
                         approval_id,
-                        f"Order approval timed out after {max_attempts} attempts: {error_str}",
+                        safe_error_message(e, f"Order approval timed out after {max_attempts} attempts"),
                         webhook_url,
                         tenant_id,
                         principal_id,
@@ -314,8 +311,14 @@ def _run_approval_thread(
                     return
 
     except Exception as e:
-        logger.error(f"[{approval_id}] Approval polling failed: {e}", exc_info=True)
-        _mark_approval_failed(approval_id, str(e), webhook_url, tenant_id, principal_id, media_buy_id)
+        _mark_approval_failed(
+            approval_id,
+            safe_error_message(e, f"Order approval polling failed for {approval_id}"),
+            webhook_url,
+            tenant_id,
+            principal_id,
+            media_buy_id,
+        )
 
     finally:
         # Remove from active approvals
@@ -348,17 +351,12 @@ def _mark_approval_complete(
     media_buy_id: str,
 ):
     """Mark approval as completed and send webhook notification."""
+    from src.core.database.repositories.sync_job import SyncJobRepository
+
     try:
         with get_db_session() as db:
-            import json
-
-            stmt = select(SyncJob).where(SyncJob.sync_id == approval_id)
-            approval_job = db.scalars(stmt).first()
-            if approval_job:
-                approval_job.status = "completed"
-                approval_job.completed_at = datetime.now(UTC)
-                approval_job.summary = json.dumps(summary) if summary else None
-                db.commit()
+            SyncJobRepository(db, tenant_id).mark_completed(approval_id, summary or None)
+            db.commit()
 
         # Send webhook notification
         if webhook_url:
@@ -388,27 +386,13 @@ def _mark_approval_failed(
 ):
     """Mark approval as failed and send webhook notification."""
     try:
-        # Read the progress fields BEFORE the session closes. ``db.commit()``
-        # expires every attribute on ``approval_job``, so touching ``.progress``
-        # after the ``with`` block raises DetachedInstanceError — which the
-        # ``except`` below then swallowed, and the buyer was never told the order
-        # had failed at all (salesagent-98t2, reproduced by
-        # tests/integration/test_order_approval_webhook_signing.py).
-        order_id: str | None = None
-        attempts: int | None = None
-
-        with get_db_session() as db:
-            stmt = select(SyncJob).where(SyncJob.sync_id == approval_id)
-            approval_job = db.scalars(stmt).first()
-            if approval_job:
-                approval_job.status = "failed"
-                approval_job.completed_at = datetime.now(UTC)
-                approval_job.error_message = error_message
-                db.commit()
-
-                progress = approval_job.progress or {}
-                order_id = progress.get("order_id")
-                attempts = progress.get("attempts")
+        # The progress is read inside the unit that records the failure: once it commits,
+        # the row is expired, and reading it after raised DetachedInstanceError, which the
+        # ``except`` below swallowed, so the buyer was never told the order had failed
+        # (salesagent-98t2, reproduced by tests/integration/test_order_approval_webhook_signing.py).
+        progress = record_sync_failure(tenant_id, approval_id, error_message)
+        order_id: str | None = progress.get("order_id")
+        attempts: int | None = progress.get("attempts")
 
         # Send webhook notification
         if webhook_url:
