@@ -489,6 +489,8 @@
             <button type="button" class="btn btn-secondary btn-sm" id="publisher-token-issue" data-rotate="1"
                     title="Rotate token: issues a new one, shown once; the old one stops working">Rotate</button>
             <button type="button" class="btn btn-danger btn-sm" id="publisher-token-revoke">Revoke</button>
+            <button type="button" class="btn btn-secondary btn-sm publisher-mcp-config-copy"
+                    title="Copies the connection settings for an AI assistant as JSON. Put your token in place of YOUR_TOKEN.">Copy MCP config</button>
             {% else %}
             <button type="button" class="btn btn-primary" id="publisher-token-issue">Create token</button>
             {% endif %}
@@ -505,6 +507,8 @@
                 <button type="button" class="btn btn-secondary" id="publisher-token-copy">Copy</button>
             </div>
             <div style="display: flex; justify-content: flex-end;">
+                <button type="button" class="btn btn-secondary publisher-mcp-config-copy"
+                        title="Copies the connection settings for an AI assistant as JSON, with this token in them.">Copy MCP config</button>
                 <button type="button" class="btn btn-primary" id="publisher-token-close">Close</button>
             </div>
         </dialog>
@@ -1022,6 +1026,24 @@ if (issueTokenBtn && tokenDialog) {
         window.location.reload();
     });
 }
+// The connection settings an AI assistant reads. In the window that shows a new token they carry
+// that token; on the page, where the token is no longer known, they carry a placeholder.
+const publisherMcpUrl = {{ publisher_mcp_url|tojson }};
+document.querySelectorAll('.publisher-mcp-config-copy').forEach(function(button) {
+    button.addEventListener('click', function() {
+        const shownToken = button.closest('dialog') ? document.getElementById('publisher-token-value').value : '';
+        const config = {mcpServers: {'sales-agent-publisher': {
+            type: 'http',
+            url: publisherMcpUrl,
+            headers: {Authorization: `Bearer ${shownToken || 'YOUR_TOKEN'}`},
+        }}};
+        copyTextWithFallback(JSON.stringify(config, null, 2), 'The MCP config').then(copied => {
+            if (!copied) return;
+            button.textContent = 'Copied';
+            setTimeout(() => { button.textContent = 'Copy MCP config'; }, 2000);
+        });
+    });
+});
 const revokeTokenBtn = document.getElementById('publisher-token-revoke');
 if (revokeTokenBtn) {
     revokeTokenBtn.addEventListener('click', async function() {

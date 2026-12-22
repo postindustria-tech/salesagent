@@ -90,7 +90,8 @@ function copyTextWithFallback(text, label) {
         panel.appendChild(field);
         panel.appendChild(closeButton);
         overlay.appendChild(panel);
-        document.body.appendChild(overlay);
+        // An open modal <dialog> makes the rest of the page inert, so the panel goes inside it.
+        (document.querySelector('dialog[open]') || document.body).appendChild(overlay);
         field.focus();
         field.select();
     }

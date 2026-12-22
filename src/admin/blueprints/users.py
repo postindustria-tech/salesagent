@@ -159,6 +159,9 @@ def list_users(tenant_id):
             can_hold_publisher_token=session_user is not None,
             can_write_publisher_token=session_user is not None and PublisherToken.may_be_held_by(session_user.role),
             publisher_token=publisher_token,
+            # The publisher MCP server finds the tenant by its host, so the address is the tenant's
+            # own origin, never the origin this page happened to be opened at.
+            publisher_mcp_url=f"{tenant.agent_url}/publisher/mcp",
         )
 
 

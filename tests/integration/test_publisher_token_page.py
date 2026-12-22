@@ -138,3 +138,33 @@ def test_deactivating_a_user_deletes_their_token(token_tenant, test_admin_app):
 
     assert response.status_code == 302
     assert "pubtok_manager" not in _rows(token_tenant)
+
+
+def test_the_page_offers_the_mcp_config_with_the_tenants_own_address(token_tenant, test_admin_app):
+    """The address is the tenant's stored origin, not the origin of the admin request (http here).
+
+    The JSON itself is built in the browser, so this checks what the server gives it.
+    """
+    from src.core.database.models import Tenant
+
+    client = _client(test_admin_app, MANAGER)
+    client.post(URL)
+    tenant = token_tenant.get_session().scalars(select(Tenant).filter_by(tenant_id=TENANT_ID)).one()
+
+    page = client.get(f"/tenant/{TENANT_ID}/users").get_data(as_text=True)
+
+    assert tenant.agent_url.startswith("https://")
+    assert f'"{tenant.agent_url}/publisher/mcp"' in page
+    # One button beside the token, one in the window that shows a new token.
+    assert page.count(">Copy MCP config</button>") == 2
+
+
+def test_the_page_offers_no_mcp_config_without_a_token_or_to_a_viewer(token_tenant, test_admin_app):
+    users_page = f"/tenant/{TENANT_ID}/users"
+
+    without_token = _client(test_admin_app, MANAGER).get(users_page).get_data(as_text=True)
+    as_viewer = _client(test_admin_app, VIEWER).get(users_page).get_data(as_text=True)
+
+    # Without a token only the window for a new one carries the button.
+    assert without_token.count(">Copy MCP config</button>") == 1
+    assert ">Copy MCP config</button>" not in as_viewer
