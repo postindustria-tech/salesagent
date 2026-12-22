@@ -1,14 +1,18 @@
 """Factory_boy factories for user and tenant auth config models.
 
-Factories: UserFactory, TenantAuthConfigFactory, TenantManagementConfigFactory
+Factories: UserFactory, PublisherTokenFactory, TenantAuthConfigFactory, TenantManagementConfigFactory
 """
 
 from __future__ import annotations
 
-import factory
-from factory import LazyAttribute, Sequence, SubFactory
+from datetime import UTC, datetime
 
-from src.core.database.models import TenantAuthConfig, TenantManagementConfig, User
+import factory
+from factory import LazyAttribute, LazyFunction, Sequence, SubFactory
+
+from src.core.credentials import hash_token, mint_publisher_token
+from src.core.credentials import token_prefix as display_prefix
+from src.core.database.models import PublisherToken, TenantAuthConfig, TenantManagementConfig, User
 from tests.factories.core import TenantFactory
 
 
@@ -25,6 +29,32 @@ class UserFactory(factory.alchemy.SQLAlchemyModelFactory):
     name = LazyAttribute(lambda o: f"User {o.user_id}")
     role = "viewer"
     is_active = True
+
+
+class PublisherTokenFactory(factory.alchemy.SQLAlchemyModelFactory):
+    """A user's publisher MCP token, stored as the admin page stores one: its hash and prefix.
+
+    Pass the plaintext as ``token=`` to present it afterwards; the row never holds it. The user
+    defaults to a manager, the least role that may hold a token.
+    """
+
+    class Meta:
+        model = PublisherToken
+        sqlalchemy_session = None
+        sqlalchemy_session_persistence = "commit"
+        exclude = ("user",)
+
+    class Params:
+        token = LazyFunction(mint_publisher_token)
+
+    user = SubFactory(UserFactory, role="manager")
+    tenant_id = LazyAttribute(lambda o: o.user.tenant_id)
+    user_id = LazyAttribute(lambda o: o.user.user_id)
+    token_hash = LazyAttribute(lambda o: hash_token(o.token))
+    token_prefix = LazyAttribute(lambda o: display_prefix(o.token))
+    created_at = LazyFunction(lambda: datetime.now(UTC))
+    expires_at = LazyAttribute(lambda o: o.created_at + PublisherToken.LIFETIME)
+    last_used_at = None
 
 
 class TenantAuthConfigFactory(factory.alchemy.SQLAlchemyModelFactory):

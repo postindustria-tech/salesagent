@@ -928,6 +928,17 @@ class UserRole(StrEnum):
     ADMIN = "admin"
 
 
+#: The least role any write in the admin pages needs.
+WRITE_MINIMUM_ROLE = UserRole.MANAGER
+
+
+def role_at_least(role: str, minimum: UserRole) -> bool:
+    """Whether a user holding *role* ranks at or above *minimum*. A role this code does not know ranks as viewer."""
+    ranks = list(UserRole)
+    held = UserRole(role) if role in UserRole else UserRole.VIEWER
+    return ranks.index(held) >= ranks.index(minimum)
+
+
 class User(Base):
     __tablename__ = "users"
 
@@ -968,6 +979,8 @@ class PublisherToken(Base):
 
     #: How long a token is valid from the moment it is issued or rotated.
     LIFETIME = timedelta(days=90)
+    #: How stale ``last_used_at`` may be before a call writes it again: one write a minute at most.
+    USE_RECORD_INTERVAL = timedelta(minutes=1)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     tenant_id: Mapped[str] = mapped_column(
@@ -997,6 +1010,15 @@ class PublisherToken(Base):
         self.expires_at = now + self.LIFETIME
         self.last_used_at = None
         return token
+
+    @staticmethod
+    def may_be_held_by(role: str) -> bool:
+        """Whether a user with *role* may hold a token: the roles that may write in the admin pages."""
+        return role_at_least(role, WRITE_MINIMUM_ROLE)
+
+    def usable_at(self, now: datetime) -> bool:
+        """Whether the token is still inside its lifetime at *now*."""
+        return now < self.expires_at
 
 
 class TenantAuthConfig(Base):

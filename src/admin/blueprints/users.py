@@ -10,10 +10,10 @@ from src.admin.auth_utils import is_email_shaped
 from src.admin.form_validation import json_object_body, required_values
 from src.admin.utils import require_tenant_access
 from src.admin.utils.audit_decorator import log_admin_action, record_admin_action_failure
-from src.admin.utils.helpers import role_permits, session_caller_email
+from src.admin.utils.helpers import session_caller_email
 from src.core.database.database_session import get_db_session
 from src.core.database.integrity import resolve_or_write
-from src.core.database.models import Tenant, TenantAuthConfig, User, UserRole
+from src.core.database.models import PublisherToken, Tenant, TenantAuthConfig, User, UserRole
 from src.core.database.repositories.tenant_config import TenantConfigRepository, UserChange
 from src.core.database.repositories.uow import TenantConfigUoW
 from src.core.operator_errors import StateConflict, TenantNotFound
@@ -157,14 +157,9 @@ def list_users(tenant_id):
             oidc_enabled=oidc_enabled,
             role_descriptions=ROLE_DESCRIPTIONS,
             can_hold_publisher_token=session_user is not None,
-            can_write_publisher_token=session_user is not None and _may_hold_publisher_token(session_user.role),
+            can_write_publisher_token=session_user is not None and PublisherToken.may_be_held_by(session_user.role),
             publisher_token=publisher_token,
         )
-
-
-def _may_hold_publisher_token(role: str) -> bool:
-    """Whether a user with *role* may hold a publisher MCP token: the roles that may write in the admin pages."""
-    return role_permits(role, "POST")
 
 
 def _session_user_or_refuse(uow: TenantConfigUoW, tenant_id: str) -> User:
@@ -188,7 +183,7 @@ def issue_publisher_token(tenant_id):
     with TenantConfigUoW(tenant_id) as uow:
         user = _session_user_or_refuse(uow, tenant_id)
         # A super admin passes the access check whatever role their user row holds.
-        if not _may_hold_publisher_token(user.role):
+        if not PublisherToken.may_be_held_by(user.role):
             raise PublisherTokenNeedsWriteRole(f"Read-only user asked for a publisher token of tenant {tenant_id}")
         row, token = uow.tenant_config.issue_publisher_token(user.user_id)
         response = jsonify(
@@ -307,7 +302,7 @@ def update_role(tenant_id, user_id):
     with TenantConfigUoW(tenant_id) as uow:
         assert uow.tenant_config is not None
         change = uow.tenant_config.set_user_role(user_id, UserRole(new_role))
-        if change.outcome == "changed" and not _may_hold_publisher_token(new_role):
+        if change.outcome == "changed" and not PublisherToken.may_be_held_by(new_role):
             uow.tenant_config.revoke_publisher_token(user_id)
     _flash_user_change(change, f"User {change.email} role updated to {new_role}")
 

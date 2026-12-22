@@ -67,7 +67,12 @@ from tests.factories.targeting import (
     PropertyListReferenceFactory,
     TargetingFactory,
 )
-from tests.factories.user import TenantAuthConfigFactory, TenantManagementConfigFactory, UserFactory
+from tests.factories.user import (
+    PublisherTokenFactory,
+    TenantAuthConfigFactory,
+    TenantManagementConfigFactory,
+    UserFactory,
+)
 from tests.factories.webhook import PushNotificationConfigFactory, WebhookDeliveryLogFactory, WebhookTaskContextFactory
 from tests.factories.workflow import ContextFactory, ObjectWorkflowMappingFactory, WorkflowStepFactory
 
@@ -105,6 +110,7 @@ ALL_FACTORIES = [
     CreativeAssignmentFactory,
     FormatPerformanceMetricsFactory,
     UserFactory,
+    PublisherTokenFactory,
     TenantAuthConfigFactory,
     TenantManagementConfigFactory,
     SigningKeyFactory,
@@ -165,6 +171,7 @@ __all__ = [
     "TenantAuthConfigFactory",
     "TenantManagementConfigFactory",
     "TenantFactory",
+    "PublisherTokenFactory",
     "UserFactory",
     "WebhookDeliveryLogFactory",
     "WebhookTaskContextFactory",

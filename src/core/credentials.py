@@ -29,6 +29,10 @@ TOKEN_PREFIX_LENGTH = 12
 #: Bytes of randomness behind every credential this module mints.
 _ENTROPY_BYTES = 32
 
+#: What every publisher MCP token starts with. The publisher server refuses any other credential
+#: before a lookup, and the buyer server finds no principal for one.
+PUBLISHER_TOKEN_PREFIX = "pub_"
+
 
 def mint_token() -> str:
     """A fresh buyer token: ``tok_`` and 32 URL-safe random bytes."""
@@ -50,7 +54,7 @@ def mint_publisher_token() -> str:
     It authenticates one admin-UI user at the publisher MCP server. The prefix keeps it apart
     from a buyer token, so each server can refuse the other kind before any lookup.
     """
-    return f"pub_{secrets.token_urlsafe(_ENTROPY_BYTES)}"
+    return f"{PUBLISHER_TOKEN_PREFIX}{secrets.token_urlsafe(_ENTROPY_BYTES)}"
 
 
 def hash_token(token: str) -> str:

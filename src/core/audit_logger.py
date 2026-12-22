@@ -229,6 +229,7 @@ class AuditLogger:
         details: dict[str, Any] | None = None,
         error: str | None = None,
         tenant_id: str | None = None,
+        notify: bool = True,
     ):
         """Log an adapter operation with full audit context.
 
@@ -241,6 +242,8 @@ class AuditLogger:
             details: Additional operation details
             error: Error message if operation failed
             tenant_id: Override tenant ID (uses instance tenant_id if not provided)
+            notify: False to write the record without a Slack audit notification, for a caller
+                whose failures a user can repeat at will (a read), which would flood the channel
         """
         # Use provided tenant_id or fall back to instance tenant_id
         tenant_id = tenant_id or self.tenant_id
@@ -294,6 +297,9 @@ class AuditLogger:
             error=error,
             tenant_id=tenant_id,
         )
+
+        if not notify:
+            return
 
         # Send to Slack audit channel if configured
         try:

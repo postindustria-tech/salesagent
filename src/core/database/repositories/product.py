@@ -32,6 +32,31 @@ class OfferedProduct:
     publisher_properties: list[dict]
 
 
+@dataclass(frozen=True)
+class ProductOfferStatus:
+    """A product, the ``publisher_properties`` it resolves to, and why buyers are not offered it (``None``: they are)."""
+
+    product: Product
+    publisher_properties: list[dict]
+    not_offered_reason: str | None
+
+
+def offer_statuses(products: Iterable[Product], catalog: PublisherCatalog) -> list[ProductOfferStatus]:
+    """Each of *products* with its offer status against *catalog* (:func:`offer_refusal`).
+
+    The one place a product's publisher properties are resolved and judged: ``get_products``
+    (through :func:`offered_products`), the admin products page and the publisher MCP server
+    all read the answer here, so none of them can call a product offered that another withholds.
+    """
+    statuses = []
+    for product in products:
+        publisher_properties = product.resolve_publisher_properties(catalog.refs)
+        statuses.append(
+            ProductOfferStatus(product, publisher_properties, offer_refusal(product, publisher_properties, catalog))
+        )
+    return statuses
+
+
 def offered_products(products: Iterable[Product], catalog: PublisherCatalog) -> list[OfferedProduct]:
     """The *products* buyers are offered: each naming a publisher that authorizes this agent.
 
@@ -46,13 +71,11 @@ def offered_products(products: Iterable[Product], catalog: PublisherCatalog) -> 
     it as unknown.
     """
     offered = []
-    for product in products:
-        publisher_properties = product.resolve_publisher_properties(catalog.refs)
-        refusal = offer_refusal(product, publisher_properties, catalog)
-        if refusal is None:
-            offered.append(OfferedProduct(product, publisher_properties))
+    for status in offer_statuses(products, catalog):
+        if status.not_offered_reason is None:
+            offered.append(OfferedProduct(status.product, status.publisher_properties))
         else:
-            logger.warning("Product %s is not offered: %s", product.product_id, refusal)
+            logger.warning("Product %s is not offered: %s", status.product.product_id, status.not_offered_reason)
     return offered
 
 

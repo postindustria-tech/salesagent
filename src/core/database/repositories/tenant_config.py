@@ -19,7 +19,7 @@ from typing import Any, Literal, NamedTuple
 from typing import cast as type_cast
 
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy import literal, select, update
+from sqlalchemy import literal, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import func
@@ -256,6 +256,46 @@ class TenantConfigRepository(Repository):
             return False
         self._session.delete(row)
         return True
+
+    def find_publisher_token(self, token_hash: str) -> tuple[PublisherToken, User] | None:
+        """The tenant's publisher MCP token whose hash is *token_hash*, with its user; None when the tenant has none.
+
+        Scoped to this tenant, so a token of another tenant is not found. The caller decides whether
+        the token is usable (expiry, the user's state and role).
+        """
+        stmt = (
+            select(PublisherToken, User)
+            .join(User, User.user_id == PublisherToken.user_id)
+            .where(
+                PublisherToken.tenant_id == self._tenant_id,
+                PublisherToken.token_hash == token_hash,
+                User.tenant_id == self._tenant_id,
+            )
+        )
+        found = self._session.execute(stmt).first()
+        return (found[0], found[1]) if found else None
+
+    def touch_publisher_token(self, row: PublisherToken, now: datetime) -> None:
+        """Record that *row* was used at *now*, unless it was recorded less than ``USE_RECORD_INTERVAL`` ago.
+
+        One conditional UPDATE, not a change to the loaded row: a token revoked or rotated since
+        it was looked up matches no row, and that writes nothing instead of failing the call.
+        """
+        stmt = (
+            update(PublisherToken)
+            .where(
+                PublisherToken.id == row.id,
+                PublisherToken.tenant_id == self._tenant_id,
+                PublisherToken.token_hash == row.token_hash,
+                or_(
+                    PublisherToken.last_used_at.is_(None),
+                    PublisherToken.last_used_at <= now - PublisherToken.USE_RECORD_INTERVAL,
+                ),
+            )
+            .values(last_used_at=now)
+            .execution_options(synchronize_session=False)
+        )
+        self._session.execute(stmt)
 
     def _get_user(self, user_id: str) -> User | None:
         stmt = select(User).filter_by(tenant_id=self._tenant_id, user_id=user_id)
