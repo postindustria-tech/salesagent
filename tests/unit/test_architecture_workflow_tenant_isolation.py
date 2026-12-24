@@ -173,6 +173,18 @@ WORKFLOW_PRINCIPAL_SCOPE_EXEMPT: dict[str, str] = {
         "Admin policy review queue only (src/admin/blueprints/policy.py, via "
         "list/get/settle_pending_policy_review) -- the publisher reviewing its tenant's queue."
     ),
+    "_awaiting_publisher": (
+        "Publisher MCP server only (src/services/publisher_reads.list_pending_approvals, via "
+        "list/count_awaiting_publisher) -- the tenant's approval queues, read by a publisher user."
+    ),
+    "mappings_for_steps": (
+        "Publisher MCP server only (src/services/publisher_reads.list_pending_approvals) -- takes "
+        "the ids of steps list_awaiting_publisher returned, across the tenant by definition."
+    ),
+    "media_buy_ids_awaiting_approval": (
+        "Publisher MCP server only (src/services/publisher_reads list_media_buys/get_media_buy) -- "
+        "whether the publisher has an approval to decide on each of its tenant's buys."
+    ),
 }
 
 

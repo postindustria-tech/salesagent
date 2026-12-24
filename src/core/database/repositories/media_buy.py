@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session, joinedload
 
 from src.core.database.models import (
@@ -430,6 +430,44 @@ class MediaBuyRepository(SessionEffectsMixin):
         if eager_load_principal:
             stmt = stmt.options(joinedload(MediaBuy.principal))
         return list(self._session.scalars(stmt).all())
+
+    def page_for_tenant(
+        self,
+        *,
+        statuses: Collection[PersistedMediaBuyStatus] | None,
+        start_date_from: datetime.date | None,
+        start_date_to: datetime.date | None,
+        offset: int,
+        limit: int,
+    ) -> tuple[list[MediaBuy], int]:
+        """One page of the tenant's buys, newest first, and how many buys the filters match in all.
+
+        ``statuses`` keeps buys whose stored status is one of them (``None``: any). The two
+        dates bound the flight's start day, both ends inclusive. Ties on ``created_at``
+        break on ``media_buy_id``, so a page boundary is stable.
+        """
+        stmt = select(MediaBuy).where(MediaBuy.tenant_id == self._tenant_id)
+        if statuses is not None:
+            stmt = stmt.where(MediaBuy.status.in_(list(statuses)))
+        if start_date_from is not None:
+            stmt = stmt.where(MediaBuy.start_date >= start_date_from)
+        if start_date_to is not None:
+            stmt = stmt.where(MediaBuy.start_date <= start_date_to)
+        total = self._session.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+        page = stmt.order_by(MediaBuy.created_at.desc(), MediaBuy.media_buy_id.asc()).offset(offset).limit(limit)
+        return list(self._session.scalars(page).all()), total
+
+    def list_by_ids(self, media_buy_ids: Collection[str]) -> list[MediaBuy]:
+        """The tenant's buys among *media_buy_ids*; an id of no buy of this tenant is left out."""
+        if not media_buy_ids:
+            return []
+        return list(
+            self._session.scalars(
+                select(MediaBuy).where(
+                    MediaBuy.tenant_id == self._tenant_id, MediaBuy.media_buy_id.in_(list(media_buy_ids))
+                )
+            ).all()
+        )
 
     def list_in_flight_on_date(
         self,
