@@ -132,7 +132,7 @@ def _get_media_buy_delivery_impl(
     # (cross-field constraint the schema can't express, so it reaches us as valid).
     _validate_attribution_window(req.attribution_window)
 
-    return get_media_buy_delivery(req, identity=identity, webhook_context=False)
+    return get_media_buy_delivery(req, identity=identity, webhook_context=False, counts_as_poll=True)
 
 
 def delivery_for_media_buy(
@@ -163,11 +163,12 @@ def delivery_for_media_buy(
         # Resolution from stored ids: the job acts as the buy's owner, on the buy's account.
         identity=identity_of(media_buy.tenant_id, media_buy.principal_id, media_buy.account_id),
         webhook_context=True,
+        counts_as_poll=True,
     )
 
 
 def get_media_buy_delivery(
-    req: GetMediaBuyDeliveryRequest, *, identity: ResolvedIdentity, webhook_context: bool
+    req: GetMediaBuyDeliveryRequest, *, identity: ResolvedIdentity, webhook_context: bool, counts_as_poll: bool
 ) -> GetMediaBuyDeliveryResponse:
     """Gather delivery for the buys *req* names, for an already-resolved caller.
 
@@ -183,6 +184,13 @@ def get_media_buy_delivery(
     buyer's pull gets the figures reported so far with the buy's lifecycle status (the same
     page: the seller "returns the buy in `media_buy_deliveries` with zero or partial
     metrics"). Required, so no caller gets the webhook answer by omission.
+
+    *counts_as_poll* says whether this read takes the next ``sequence_number`` of the buy.
+    The number is a persistent counter of the reports given to the BUYER, who reads a gap
+    in it as a report it missed. A read on the publisher's side, which the buyer never
+    receives, passes ``False``: the answer then carries no ``sequence_number`` and the
+    counter stays where it was. Required, so no new caller moves the buyer's counter by
+    omission.
     """
     principal_id = identity.principal.principal_id
     tenant = identity.tenant
@@ -589,7 +597,7 @@ def get_media_buy_delivery(
         # sequence_number: persistent auto-increment per media buy via WebhookDeliveryLog
         sequence_number = None
         # FIXME(#2129): delivery UoW should provide DeliveryRepository directly
-        if deliveries and uow.session is not None:
+        if counts_as_poll and deliveries and uow.session is not None:
             delivery_repo = DeliveryRepository(uow.session, tenant.tenant_id)
             # Use the first media buy's sequence as the response-level sequence
             first_mb_id = deliveries[0].media_buy_id

@@ -23,13 +23,13 @@ from typing import Any, Literal
 from typing import cast as type_cast
 
 from pydantic import BaseModel
-from sqlalchemy import ColumnElement, Select, SQLColumnExpression, case, func, literal, select, update
+from sqlalchemy import ColumnElement, Select, SQLColumnExpression, and_, case, func, literal, or_, select, update
 from sqlalchemy.engine import CursorResult
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, contains_eager
 
 from src.core.database.jsonb_append import jsonb_list_append
 from src.core.database.models import Context as DBContext
-from src.core.database.models import ObjectWorkflowMapping, Principal, WorkflowStep
+from src.core.database.models import Creative, ObjectWorkflowMapping, Principal, WorkflowStep
 from src.core.database.repositories.base import Repository
 from src.core.errors.details import EntityRefDetails
 from src.core.operator_errors import WorkflowStepNotFound
@@ -229,6 +229,39 @@ AWAITING_APPROVAL_STATUSES = ("requires_approval", "pending_approval")
 #: The statuses a buyer may close its own step from with ``complete_task``. A step that
 #: awaits approval is not among them: the seller decides it.
 BUYER_COMPLETABLE_STATUSES = ("pending", "in_progress")
+
+
+def _is_pending_policy_review() -> ColumnElement[bool]:
+    """A ``policy_review`` step still ``pending``: a step of the policy page's queue."""
+    return and_(WorkflowStep.step_type == "policy_review", WorkflowStep.status == "pending")
+
+
+def _names_a_creative_in_review(tenant_id: str) -> ColumnElement[bool]:
+    """The step names a creative of its OWN requester that is still ``pending_review``.
+
+    For a statement that selects ``WorkflowStep`` joined to its ``DBContext``: both are
+    correlated here. A creative is identified by (creative id, tenant, principal) and the
+    buyer chooses the id, so two buyers of one tenant may use the same one. The step's
+    requester is therefore part of the match. That is the step's own principal, not the
+    caller's: the statement stays as wide as the tenant.
+    """
+    return (
+        select(ObjectWorkflowMapping.id)
+        .join(
+            Creative,
+            and_(
+                Creative.creative_id == ObjectWorkflowMapping.object_id,
+                Creative.tenant_id == tenant_id,
+                Creative.principal_id == DBContext.principal_id,
+            ),
+        )
+        .where(
+            ObjectWorkflowMapping.step_id == WorkflowStep.step_id,
+            ObjectWorkflowMapping.object_type == "creative",
+            Creative.status == "pending_review",
+        )
+        .exists()
+    )
 
 
 class WorkflowRepository(Repository):
@@ -478,11 +511,7 @@ class WorkflowRepository(Repository):
         return (
             select(WorkflowStep)
             .join(DBContext)
-            .where(
-                DBContext.tenant_id == self._tenant_id,
-                WorkflowStep.step_type == "policy_review",
-                WorkflowStep.status == "pending",
-            )
+            .where(DBContext.tenant_id == self._tenant_id, _is_pending_policy_review())
         )
 
     def list_pending_policy_reviews(self) -> list[WorkflowStep]:
@@ -511,6 +540,99 @@ class WorkflowRepository(Repository):
             .execution_options(synchronize_session=False)
         )
         return type_cast("CursorResult[Any]", self._session.execute(stmt)).rowcount == 1
+
+    # ------------------------------------------------------------------
+    # What waits for the publisher's decision (publisher MCP server)
+    # ------------------------------------------------------------------
+
+    def _awaiting_publisher(self) -> Select[tuple[WorkflowStep]]:
+        """This tenant's steps that wait for the publisher: an approval of either queue.
+
+        The two queues of the admin UI: a step awaiting approval (media buy, update and
+        creative steps) and a pending policy review (the policy page). A creative step
+        (``sync_creatives``) is decided on the creatives review page, which sets the
+        creative's status and leaves the step open, so such a step waits only while a
+        creative it names, of its own requester, is still ``pending_review``.
+        """
+        awaiting_approval = and_(
+            WorkflowStep.status.in_(AWAITING_APPROVAL_STATUSES),
+            or_(
+                WorkflowStep.tool_name.is_distinct_from("sync_creatives"),
+                _names_a_creative_in_review(self._tenant_id),
+            ),
+        )
+        return (
+            select(WorkflowStep)
+            .join(DBContext)
+            .where(DBContext.tenant_id == self._tenant_id, or_(awaiting_approval, _is_pending_policy_review()))
+        )
+
+    def list_awaiting_publisher(self, *, offset: int, limit: int) -> list[WorkflowStep]:
+        """One page of the steps that wait for the publisher, newest first, ties broken by step id.
+
+        Each step's context comes in the same query (its requester is read from it).
+        """
+        stmt = (
+            self._awaiting_publisher()
+            .options(contains_eager(WorkflowStep.context))
+            .order_by(*_NEWEST_FIRST.clauses())
+            .offset(offset)
+            .limit(limit)
+        )
+        return list(self._session.scalars(stmt).all())
+
+    def count_awaiting_publisher(self) -> int:
+        """How many steps wait for the publisher: the total of :meth:`list_awaiting_publisher`'s pages."""
+        return self._session.scalar(select(func.count()).select_from(self._awaiting_publisher().subquery())) or 0
+
+    def mappings_for_steps(self, step_ids: Collection[str]) -> dict[str, list[ObjectWorkflowMapping]]:
+        """The object links of each of this tenant's steps *step_ids*, in link order, keyed by step id."""
+        if not step_ids:
+            return {}
+        rows = self._session.scalars(
+            select(ObjectWorkflowMapping)
+            .join(WorkflowStep, ObjectWorkflowMapping.step_id == WorkflowStep.step_id)
+            .join(DBContext, WorkflowStep.context_id == DBContext.context_id)
+            .where(ObjectWorkflowMapping.step_id.in_(list(step_ids)), DBContext.tenant_id == self._tenant_id)
+            .order_by(ObjectWorkflowMapping.id)
+        ).all()
+        grouped: dict[str, list[ObjectWorkflowMapping]] = {}
+        for mapping in rows:
+            grouped.setdefault(mapping.step_id, []).append(mapping)
+        return grouped
+
+    def media_buy_ids_awaiting_approval(self, media_buy_ids: Collection[str]) -> set[str]:
+        """The buys among *media_buy_ids* that a step of this tenant awaiting approval is linked to.
+
+        The admin approves a buy through such a step (``operations.py`` reads the same link),
+        so this is the set the publisher can act on now.
+        """
+        if not media_buy_ids:
+            return set()
+        return set(
+            self._session.scalars(
+                select(ObjectWorkflowMapping.object_id)
+                .join(WorkflowStep, ObjectWorkflowMapping.step_id == WorkflowStep.step_id)
+                .join(DBContext, WorkflowStep.context_id == DBContext.context_id)
+                .where(
+                    DBContext.tenant_id == self._tenant_id,
+                    ObjectWorkflowMapping.object_type == "media_buy",
+                    ObjectWorkflowMapping.object_id.in_(list(media_buy_ids)),
+                    WorkflowStep.status.in_(AWAITING_APPROVAL_STATUSES),
+                )
+            ).all()
+        )
+
+    def principal_names(self, principal_ids: Collection[str]) -> dict[str, str]:
+        """The display name of each of this tenant's principals *principal_ids*; an unknown id is absent."""
+        if not principal_ids:
+            return {}
+        rows = self._session.execute(
+            select(Principal.principal_id, Principal.name).where(
+                Principal.tenant_id == self._tenant_id, Principal.principal_id.in_(list(principal_ids))
+            )
+        ).all()
+        return {row.principal_id: row.name for row in rows}
 
     # ------------------------------------------------------------------
     # Context / WorkflowStep writes (no-commit; the UoW owns the boundary)
