@@ -363,6 +363,8 @@ Each table has the following columns:
 | `/tenant/<tenant_id>/users/domains` | DELETE | `src.admin.utils.helpers.require_tenant_access(role=UserRole.ADMIN)` | `remove_domain` | `users.remove_domain` |
 | `/tenant/<tenant_id>/users/domains` | POST | `src.admin.utils.helpers.require_tenant_access(role=UserRole.ADMIN)` | `add_domain` | `users.add_domain` |
 | `/tenant/<tenant_id>/users/enable-setup-mode` | POST | `src.admin.utils.helpers.require_tenant_access(role=UserRole.ADMIN)` | `enable_auth_setup_mode` | `users.enable_setup_mode` |
+| `/tenant/<tenant_id>/users/publisher-token` | DELETE | `src.admin.utils.helpers.require_tenant_access(role=UserRole.VIEWER)` | `revoke_publisher_token` | `users.revoke_publisher_token` |
+| `/tenant/<tenant_id>/users/publisher-token` | POST | `src.admin.utils.helpers.require_tenant_access(role=UserRole.VIEWER)` | `issue_publisher_token` | `users.issue_publisher_token` |
 
 ## `src/admin/blueprints/workflows.py`
 

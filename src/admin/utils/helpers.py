@@ -21,7 +21,7 @@ from werkzeug.exceptions import Forbidden
 from src.admin.csrf import SAFE_METHODS
 from src.core.config import get_settings, split_csv
 from src.core.database.database_session import get_db_session
-from src.core.database.models import Tenant, UserRole
+from src.core.database.models import WRITE_MINIMUM_ROLE, Tenant, UserRole, role_at_least
 from src.core.database.repositories.tenant_management_config import TenantManagementConfigRepository
 from src.core.database.repositories.uow import TenantConfigUoW
 from src.core.logging_config import log_safe
@@ -441,10 +441,6 @@ def _setup_session_reaches(tenant_id: str) -> bool:
     return session.get("test_tenant_id") == tenant_id or session.get("test_user_role") == "super_admin"
 
 
-#: The least role any write needs: a request whose method is outside ``SAFE_METHODS``.
-WRITE_MINIMUM_ROLE = UserRole.MANAGER
-
-
 def role_permits(role: str, method: str, *, minimum: UserRole = UserRole.VIEWER) -> bool:
     """Whether a tenant user with *role* may make a *method* request to a route that needs *minimum*.
 
@@ -452,12 +448,9 @@ def role_permits(role: str, method: str, *, minimum: UserRole = UserRole.VIEWER)
     route can ask for more with *minimum* (``admin`` for managing users, sign-in and the tenant
     itself). A role this code does not know ranks as ``viewer``, so it is read-only.
     """
-    ranks = list(UserRole)
-    held = UserRole(role) if role in UserRole else UserRole.VIEWER
-    needed = (
-        ranks.index(minimum) if method in SAFE_METHODS else max(ranks.index(minimum), ranks.index(WRITE_MINIMUM_ROLE))
-    )
-    return ranks.index(held) >= needed
+    if method in SAFE_METHODS:
+        return role_at_least(role, minimum)
+    return role_at_least(role, minimum) and role_at_least(role, WRITE_MINIMUM_ROLE)
 
 
 def caller_reads_json() -> bool:

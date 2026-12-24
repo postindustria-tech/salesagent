@@ -40,6 +40,7 @@ from src.core.exceptions import AdCPInvalidRequestError, AdCPSalesAgentError
 from src.core.http_utils import path_from_asgi_scope, requested_host
 from src.core.lifecycle import run_all_shutdown_callbacks
 from src.core.main import mcp
+from src.core.publisher_mcp import publisher_mcp
 from src.core.resolved_identity import TransportProtocol, public_identity_for
 from src.core.signing.capture import SignedExchangeCapture
 from src.core.tools._boundary import failure_response
@@ -115,6 +116,9 @@ async def app_lifespan(app: FastAPI):
 # specifies JSON responses as a first-class alternative. The SSE handling that does exist
 # here is in the creative-agent CLIENT, consuming another agent's stream, and is untouched.
 mcp_app = mcp.http_app(path="/", json_response=True, stateless_http=True)
+# The publisher server (src/core/publisher_mcp.py), built the same way for the same reasons: its
+# refusals are lifted to 401 by the same AuthChallengeResponder.
+publisher_mcp_app = publisher_mcp.http_app(path="/", json_response=True, stateless_http=True)
 
 # Create the root FastAPI app with combined lifespans so that both
 # the MCP schedulers (delivery webhooks, media-buy status) and any
@@ -123,7 +127,7 @@ app = FastAPI(
     title="AdCP Sales Agent",
     description="Unified REST API for the AdCP Sales Agent. Also serves MCP at /mcp and A2A at /a2a.",
     version="1.0.0",
-    lifespan=combine_lifespans(app_lifespan, mcp_app.lifespan),
+    lifespan=combine_lifespans(app_lifespan, mcp_app.lifespan, publisher_mcp_app.lifespan),
 )
 
 # Mount MCP at /mcp behind NOTHING.
@@ -141,10 +145,12 @@ app = FastAPI(
 # middleware stack below), so MCP, A2A and REST are all answered by the same code and no
 # transport can grow its own 401.
 app.mount("/mcp", mcp_app)
+# Read-only tools for the publisher's admin-UI users, authenticated by a personal ``pub_`` token.
+app.mount("/publisher/mcp", publisher_mcp_app)
 
 
 class _BareMcpPath:
-    """The exact path ``/mcp`` served by the MCP app, with no redirect.
+    """The exact path *prefix* (``/mcp``, ``/publisher/mcp``) served by its MCP app, with no redirect.
 
     A ``Mount`` answers ``/mcp/`` and below and only redirects ``/mcp``, and Starlette resolves a
     full match before a slash redirect, so once the lifespan installs the admin catch-all it
@@ -156,13 +162,17 @@ class _BareMcpPath:
     the client sent.
     """
 
+    def __init__(self, prefix: str, mcp_asgi_app: ASGIApp) -> None:
+        self._prefix = prefix
+        self._app = mcp_asgi_app
+
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         root_path = scope.get("root_path", "")
-        await mcp_app(
+        await self._app(
             {
                 **scope,
                 "path": f"{scope['path']}/",
-                "root_path": f"{root_path}/mcp",
+                "root_path": f"{root_path}{self._prefix}",
                 "app_root_path": scope.get("app_root_path", root_path),
             },
             receive,
@@ -170,7 +180,10 @@ class _BareMcpPath:
         )
 
 
-app.router.routes.append(Route("/mcp", _BareMcpPath(), include_in_schema=False))
+app.router.routes.append(Route("/mcp", _BareMcpPath("/mcp", mcp_app), include_in_schema=False))
+app.router.routes.append(
+    Route("/publisher/mcp", _BareMcpPath("/publisher/mcp", publisher_mcp_app), include_in_schema=False)
+)
 
 
 # ---------------------------------------------------------------------------

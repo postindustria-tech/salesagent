@@ -40,7 +40,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, backref, mapped_column, rela
 from sqlalchemy.sql import func
 
 from src.core.billing_policy import BILLING_PARTY_VALUES
-from src.core.credentials import hash_token, mint_token, token_prefix
+from src.core.credentials import hash_token, mint_publisher_token, mint_token, token_prefix
 from src.core.database.json_type import JSONType
 from src.core.errors.details import ConfigurationDetails
 from src.core.exceptions import AdCPConfigurationError, AdCPPersistedStateError
@@ -928,6 +928,17 @@ class UserRole(StrEnum):
     ADMIN = "admin"
 
 
+#: The least role any write in the admin pages needs.
+WRITE_MINIMUM_ROLE = UserRole.MANAGER
+
+
+def role_at_least(role: str, minimum: UserRole) -> bool:
+    """Whether a user holding *role* ranks at or above *minimum*. A role this code does not know ranks as viewer."""
+    ranks = list(UserRole)
+    held = UserRole(role) if role in UserRole else UserRole.VIEWER
+    return ranks.index(held) >= ranks.index(minimum)
+
+
 class User(Base):
     __tablename__ = "users"
 
@@ -954,6 +965,60 @@ class User(Base):
         Index("idx_users_email", "email"),
         Index("idx_users_google_id", "google_id"),
     )
+
+
+class PublisherToken(Base):
+    """One user's personal access token for the publisher MCP server.
+
+    A user holds at most one. The row stores the hash and a display prefix, never the token
+    (src/core/credentials.py); the plaintext is shown once, when it is issued or rotated.
+    Deleting the user or the tenant deletes the token.
+    """
+
+    __tablename__ = "publisher_tokens"
+
+    #: How long a token is valid from the moment it is issued or rotated.
+    LIFETIME = timedelta(days=90)
+    #: How stale ``last_used_at`` may be before a call writes it again: one write a minute at most.
+    USE_RECORD_INTERVAL = timedelta(minutes=1)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(
+        String(50), ForeignKey("tenants.tenant_id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(50), ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False, unique=True
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    token_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (Index("idx_publisher_tokens_tenant", "tenant_id"),)
+
+    def set_fresh_token(self) -> str:
+        """Give this row a newly minted token and a full lifetime; returns the plaintext, to be shown once.
+
+        A token the row held before stops resolving the moment the row is committed.
+        """
+        token = mint_publisher_token()
+        now = datetime.now(UTC)
+        self.token_hash = hash_token(token)
+        self.token_prefix = token_prefix(token)
+        self.created_at = now
+        self.expires_at = now + self.LIFETIME
+        self.last_used_at = None
+        return token
+
+    @staticmethod
+    def may_be_held_by(role: str) -> bool:
+        """Whether a user with *role* may hold a token: the roles that may write in the admin pages."""
+        return role_at_least(role, WRITE_MINIMUM_ROLE)
+
+    def usable_at(self, now: datetime) -> bool:
+        """Whether the token is still inside its lifetime at *now*."""
+        return now < self.expires_at
 
 
 class TenantAuthConfig(Base):

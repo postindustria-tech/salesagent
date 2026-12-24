@@ -46,7 +46,13 @@ from src.core.database.repositories.gam_inventory import GAMInventoryRepository
 from src.core.database.repositories.idempotency_attempt import IdempotencyAttemptRepository
 from src.core.database.repositories.media_buy import MediaBuyRepository
 from src.core.database.repositories.principal import PrincipalRepository
-from src.core.database.repositories.product import OfferedProduct, ProductRepository, offered_products
+from src.core.database.repositories.product import (
+    OfferedProduct,
+    ProductOfferStatus,
+    ProductRepository,
+    offer_statuses,
+    offered_products,
+)
 from src.core.database.repositories.publisher import PublisherRepository
 from src.core.database.repositories.push_notification_config import PushNotificationConfigRepository
 from src.core.database.repositories.signing_key import SigningKeyRepository
@@ -236,6 +242,15 @@ class _OffersProducts:
         assert self.products is not None
         assert self.publishers is not None
         return offered_products(self.products.list_for_offer(product_ids), self.publishers.catalog(datetime.now(UTC)))
+
+    def list_with_offer_status(self, product_ids: Collection[str] | None = None) -> list[ProductOfferStatus]:
+        """Every product of the tenant, or only those of *product_ids*, each with its offer status (:func:`offer_statuses`).
+
+        Unlike :meth:`list_offered`, a product buyers are not offered is kept, with the reason.
+        """
+        assert self.products is not None
+        assert self.publishers is not None
+        return offer_statuses(self.products.list_for_offer(product_ids), self.publishers.catalog(datetime.now(UTC)))
 
 
 class MediaBuyUoW(_OffersProducts, BaseUoW):

@@ -40,7 +40,7 @@ from src.core.database.models import (
 from src.core.database.product_pricing import get_product_pricing_options
 from src.core.database.repositories.media_buy import MediaBuyRepository
 from src.core.database.repositories.principal import PrincipalRepository
-from src.core.database.repositories.product import offer_refusal
+from src.core.database.repositories.product import offer_statuses
 from src.core.database.repositories.publisher import PublisherRepository
 from src.core.format_resolver import linked_format_contract
 from src.core.format_satisfaction import FormatOptionsOutsideCommonIntersection, refuse_outside_common_intersection
@@ -671,7 +671,10 @@ def list_products(tenant_id):
 
         # What a buyer is sold is resolved against these, so the page marks a product
         # get_products leaves out (#1845).
-        catalog = _publisher_catalog(db_session, tenant_id)
+        not_offered_reasons = {
+            status.product.product_id: status.not_offered_reason
+            for status in offer_statuses(products, _publisher_catalog(db_session, tenant_id))
+        }
 
         # Convert products to dict format for template
         products_list = []
@@ -740,9 +743,7 @@ def list_products(tenant_id):
                     },
                 ),
                 "inventory_profile": inventory_profile_dict,
-                "not_offered_reason": offer_refusal(
-                    product, product.resolve_publisher_properties(catalog.refs), catalog
-                ),
+                "not_offered_reason": not_offered_reasons[product.product_id],
                 # Dynamic product fields
                 "is_dynamic": getattr(product, "is_dynamic", False),
                 "is_dynamic_variant": getattr(product, "is_dynamic_variant", False),

@@ -710,3 +710,53 @@ def public_identity_for(headers: Mapping[str, str]) -> PublicIdentity:
     rather than a card describing nobody.
     """
     return PublicIdentity(principal=None, tenant=_addressed_tenant(headers, signed=False))
+
+
+class PublisherIdentity(BaseModel):
+    """The caller of the publisher MCP server: one admin-UI user of one tenant, by their personal token.
+
+    A separate type from :class:`ResolvedIdentity` because the caller is a USER, never a buyer
+    principal, and the publisher server holds no buyer tool. Built by
+    :func:`resolve_publisher_identity` alone. Immutable, like every identity here.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    user_id: str
+    email: str
+    role: str
+    tenant: InstanceOf[TenantContext]
+
+    @property
+    def tenant_id(self) -> str:
+        return self.tenant.tenant_id
+
+
+def resolve_publisher_identity(headers: Mapping[str, str]) -> PublisherIdentity:
+    """The publisher MCP caller the request's Bearer token names, or a refusal.
+
+    * no Bearer: AUTH_MISSING;
+    * a Bearer that is not a publisher token (a buyer ``tok_``, for example): AUTH_INVALID,
+      before any lookup;
+    * a publisher token that is not one of this tenant's usable tokens (unknown, expired, of an
+      inactive user, or of a role that may not hold one): AUTH_INVALID.
+
+    The tenant comes from the ``Host`` alone (``signed=True`` is the host-only reading of
+    ``_addressed_tenant``): the ``x-adcp-tenant`` header is unauthenticated routing data, and
+    a token is looked up inside the tenant the host names, so a token of another tenant is
+    not found there.
+    """
+    from src.core.auth_utils import get_publisher_caller
+    from src.core.credentials import PUBLISHER_TOKEN_PREFIX
+    from src.core.exceptions import AdCPAuthenticationError, AdCPAuthRequiredError
+
+    token = _extract_auth_token(headers)
+    if token is None:
+        raise AdCPAuthRequiredError()
+    if not token.startswith(PUBLISHER_TOKEN_PREFIX):
+        raise AdCPAuthenticationError()
+    tenant = _addressed_tenant(headers, signed=True)
+    caller = get_publisher_caller(token, tenant.tenant_id)
+    if caller is None:
+        raise AdCPAuthenticationError()
+    return PublisherIdentity(user_id=caller.user_id, email=caller.email, role=caller.role, tenant=tenant)

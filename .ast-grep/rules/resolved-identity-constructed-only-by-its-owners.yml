@@ -19,11 +19,12 @@ id: resolved-identity-constructed-only-by-its-owners
 language: Python
 severity: error
 message: >-
-  ResolvedIdentity, AccountIdentity and PublicIdentity are constructed in two places:
+  ResolvedIdentity, AccountIdentity, PublicIdentity and PublisherIdentity are constructed in two places:
   src/core/resolved_identity (production: _resolve_identity and identity_of) and
   tests.factories.principal.PrincipalFactory (tests: make_identity, make_account_identity and
-  make_public_identity). Call the factory; an inline construction is a second source of
-  identity defaults.
+  make_public_identity). PublisherIdentity has no test constructor: a test reaches it through
+  the publisher MCP server with a token. Call the factory; an inline construction is a second
+  source of identity defaults.
 files:
   - "src/**/*.py"
   - "tests/**/*.py"
@@ -45,3 +46,7 @@ rule:
     - pattern: $MOD.AccountIdentity($$$ARGS)
     - pattern: AccountIdentity.model_validate($$$ARGS)
     - pattern: AccountIdentity.model_construct($$$ARGS)
+    - pattern: PublisherIdentity($$$ARGS)
+    - pattern: $MOD.PublisherIdentity($$$ARGS)
+    - pattern: PublisherIdentity.model_validate($$$ARGS)
+    - pattern: PublisherIdentity.model_construct($$$ARGS)

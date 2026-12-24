@@ -453,6 +453,68 @@
     </div>
     {% endif %}
 
+    <!-- Publisher MCP access token: the signed-in user's own -->
+    <div class="card" id="publisher-token-card">
+        <div class="card-header">
+            <h2>Your Publisher MCP Access Token</h2>
+            {% if publisher_token and publisher_token.expired %}
+            <span class="status-badge status-warning">Expired</span>
+            {% elif publisher_token %}
+            <span class="status-badge status-success">Active</span>
+            {% else %}
+            <span class="status-badge">No token</span>
+            {% endif %}
+        </div>
+        <p style="color: #6b7280; font-size: 0.875rem; margin-bottom: 1rem;">
+            A personal token that lets your AI assistant work with {{ tenant_name }} on your behalf, with your role.
+            It is shown once, when you create or rotate it. Keep it like a password.
+        </p>
+        {% if not can_hold_publisher_token %}
+        <p style="font-size: 0.875rem; margin: 0;">
+            Your session is not a user of this tenant, so it cannot hold a personal token.
+        </p>
+        {% elif not can_write_publisher_token %}
+        <p style="font-size: 0.875rem; margin: 0;">
+            Your role is read-only, so you cannot create a token. Ask an admin of {{ tenant_name }} for the manager role.
+        </p>
+        {% else %}
+        <div style="display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap;">
+            {% if publisher_token %}
+            <code class="token-display" title="Only the first characters are kept in a readable form; the token itself is stored hashed">{{ publisher_token.prefix }}…</code>
+            <span style="font-size: 0.875rem; color: #6b7280;">
+                created {{ publisher_token.created_at.strftime('%Y-%m-%d') }}
+                · expires {{ publisher_token.expires_at.strftime('%Y-%m-%d') }}
+                · last used {{ publisher_token.last_used_at.strftime('%Y-%m-%d') if publisher_token.last_used_at else 'never' }}
+            </span>
+            <button type="button" class="btn btn-secondary btn-sm" id="publisher-token-issue" data-rotate="1"
+                    title="Rotate token: issues a new one, shown once; the old one stops working">Rotate</button>
+            <button type="button" class="btn btn-danger btn-sm" id="publisher-token-revoke">Revoke</button>
+            <button type="button" class="btn btn-secondary btn-sm publisher-mcp-config-copy"
+                    title="Copies the connection settings for an AI assistant as JSON. Put your token in place of YOUR_TOKEN.">Copy MCP config</button>
+            {% else %}
+            <button type="button" class="btn btn-primary" id="publisher-token-issue">Create token</button>
+            {% endif %}
+        </div>
+
+        <!-- The new token, shown once. Closing the window clears it and reloads the page. -->
+        <dialog id="publisher-token-dialog" style="border: none; border-radius: 0.75rem; padding: 1.5rem; max-width: 36rem; width: 90%; box-shadow: 0 10px 40px rgba(0,0,0,0.25);">
+            <h3 style="font-size: 1.125rem; font-weight: 600; margin: 0 0 0.5rem;">Your new access token</h3>
+            <p style="font-size: 0.875rem; color: #6b7280; margin: 0 0 1rem;">
+                Copy it now. After you close this window it is never shown in full again.
+            </p>
+            <div style="display: flex; gap: 0.5rem; margin-bottom: 1.25rem;">
+                <input type="text" id="publisher-token-value" readonly aria-label="Access token" style="flex: 1; font-family: monospace; padding: 0.5rem; border: 1px solid #d1d5db; border-radius: 0.375rem;">
+                <button type="button" class="btn btn-secondary" id="publisher-token-copy">Copy</button>
+            </div>
+            <div style="display: flex; justify-content: flex-end;">
+                <button type="button" class="btn btn-secondary publisher-mcp-config-copy"
+                        title="Copies the connection settings for an AI assistant as JSON, with this token in them.">Copy MCP config</button>
+                <button type="button" class="btn btn-primary" id="publisher-token-close">Close</button>
+            </div>
+        </dialog>
+        {% endif %}
+    </div>
+
     <!-- SSO Configuration -->
     <div class="card">
         <div class="card-header">
@@ -926,6 +988,76 @@ document.getElementById('disable-oidc-btn').addEventListener('click', async func
         alert('Failed to deactivate SSO');
     }
 });
+
+// Publisher MCP access token
+const publisherTokenUrl = `${scriptRoot}/tenant/${tenantId}/users/publisher-token`;
+const issueTokenBtn = document.getElementById('publisher-token-issue');
+const tokenDialog = document.getElementById('publisher-token-dialog');
+if (issueTokenBtn && tokenDialog) {
+    const tokenField = document.getElementById('publisher-token-value');
+    const copyTokenBtn = document.getElementById('publisher-token-copy');
+    issueTokenBtn.addEventListener('click', async function() {
+        if (issueTokenBtn.dataset.rotate && !confirm('Rotate the token? The current one stops working at once.')) return;
+        // One request at a time: a second click would issue a second token.
+        issueTokenBtn.disabled = true;
+        try {
+            const response = await fetch(publisherTokenUrl, {method: 'POST', credentials: 'same-origin'});
+            const data = await response.json();
+            if (!data.success) { alert(adminErrorText(data)); return; }
+            tokenField.value = data.token;
+            tokenDialog.showModal();
+        } catch (err) {
+            // A session that ended answers with the sign-in page, which is not JSON.
+            console.error('Error creating the publisher token:', err);
+            alert('Failed to create the token. Reload the page and sign in again if your session ended.');
+        } finally {
+            issueTokenBtn.disabled = false;
+        }
+    });
+    copyTokenBtn.addEventListener('click', function() {
+        copyTextWithFallback(tokenField.value, 'The access token').then(copied => {
+            if (copied) copyTokenBtn.textContent = 'Copied';
+        });
+    });
+    document.getElementById('publisher-token-close').addEventListener('click', () => tokenDialog.close());
+    // Any way of closing (the button or Esc) drops the token from the page and shows the stored prefix.
+    tokenDialog.addEventListener('close', function() {
+        tokenField.value = '';
+        window.location.reload();
+    });
+}
+// The connection settings an AI assistant reads. In the window that shows a new token they carry
+// that token; on the page, where the token is no longer known, they carry a placeholder.
+const publisherMcpUrl = {{ publisher_mcp_url|tojson }};
+document.querySelectorAll('.publisher-mcp-config-copy').forEach(function(button) {
+    button.addEventListener('click', function() {
+        const shownToken = button.closest('dialog') ? document.getElementById('publisher-token-value').value : '';
+        const config = {mcpServers: {'sales-agent-publisher': {
+            type: 'http',
+            url: publisherMcpUrl,
+            headers: {Authorization: `Bearer ${shownToken || 'YOUR_TOKEN'}`},
+        }}};
+        copyTextWithFallback(JSON.stringify(config, null, 2), 'The MCP config').then(copied => {
+            if (!copied) return;
+            button.textContent = 'Copied';
+            setTimeout(() => { button.textContent = 'Copy MCP config'; }, 2000);
+        });
+    });
+});
+const revokeTokenBtn = document.getElementById('publisher-token-revoke');
+if (revokeTokenBtn) {
+    revokeTokenBtn.addEventListener('click', async function() {
+        if (!confirm('Revoke the token? Your assistant loses access at once.')) return;
+        try {
+            const response = await fetch(publisherTokenUrl, {method: 'DELETE', credentials: 'same-origin'});
+            const data = await response.json();
+            if (data.success) { window.location.reload(); } else { alert(adminErrorText(data)); }
+        } catch (err) {
+            console.error('Error revoking the publisher token:', err);
+            alert('Failed to revoke the token');
+        }
+    });
+}
 
 // Disable setup mode
 const disableSetupBtn = document.getElementById('disable-setup-mode-btn');

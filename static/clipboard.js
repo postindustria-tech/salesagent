@@ -19,6 +19,10 @@
  * @returns {Promise<boolean>}
  */
 function copyTextWithFallback(text, label) {
+    // An open modal <dialog> makes the rest of the page inert: an element outside it can take
+    // neither focus nor a selection. So the helper's own elements go inside that dialog.
+    const host = document.querySelector('dialog[open]') || document.body;
+
     function copyBySelection() {
         const previousFocus = document.activeElement;
         const field = document.createElement('textarea');
@@ -29,9 +33,14 @@ function copyTextWithFallback(text, label) {
             field.style.position = 'fixed';
             field.style.top = '0';
             field.style.left = '-9999px';
-            document.body.appendChild(field);
+            host.appendChild(field);
+            field.focus();
             field.select();
-            copied = document.execCommand('copy');
+            // execCommand reports success even with nothing selected, so a field that could not
+            // take focus counts as a failed copy and the next attempt runs.
+            if (document.activeElement === field) {
+                copied = document.execCommand('copy');
+            }
         } catch (error) {
             copied = false;
         } finally {
@@ -82,6 +91,10 @@ function copyTextWithFallback(text, label) {
         closeButton.addEventListener('click', close);
         overlay.addEventListener('keydown', function (keyEvent) {
             if (keyEvent.key === 'Escape') {
+                // Escape closes this panel only. Without this it would also cancel the modal
+                // dialog the panel sits in, and that dialog may hold what is being copied.
+                keyEvent.preventDefault();
+                keyEvent.stopPropagation();
                 close();
             }
         });
@@ -90,7 +103,7 @@ function copyTextWithFallback(text, label) {
         panel.appendChild(field);
         panel.appendChild(closeButton);
         overlay.appendChild(panel);
-        document.body.appendChild(overlay);
+        host.appendChild(overlay);
         field.focus();
         field.select();
     }

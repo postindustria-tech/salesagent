@@ -85,7 +85,7 @@ def preserved_global_app_state() -> Iterator[None]:
 
 
 def _rearm_mcp_session_manager() -> None:
-    """Clear the ``/mcp`` session manager's "already ran" latch.
+    """Clear the "already ran" latch of the ``/mcp`` and ``/publisher/mcp`` session managers.
 
     ``StreamableHTTPSessionManager.run()`` unwinds everything else itself on exit
     (task group cancelled, ``_task_group`` cleared, session and owner maps
@@ -101,7 +101,8 @@ def _rearm_mcp_session_manager() -> None:
     """
     import src.app as app_module
 
-    for route in getattr(app_module.mcp_app, "routes", []):
-        manager = getattr(getattr(route, "endpoint", None), "session_manager", None)
-        if manager is not None:
-            manager._has_started = False
+    for mcp_asgi_app in (app_module.mcp_app, app_module.publisher_mcp_app):
+        for route in getattr(mcp_asgi_app, "routes", []):
+            manager = getattr(getattr(route, "endpoint", None), "session_manager", None)
+            if manager is not None:
+                manager._has_started = False
